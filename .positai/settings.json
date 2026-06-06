@@ -1,0 +1,20 @@
+{
+  "permission": {
+    "executeCode": {
+      "*": "allow"
+    },
+    "bash": {
+      "wc *": "allow",
+      "cut *": "allow",
+      "sort *": "allow",
+      "tail *": "allow",
+      "cat *": "allow"
+    },
+    "edit": {
+      "*.R": "allow"
+    }
+  },
+  "sandbox": {
+    "enabled": true
+  }
+}

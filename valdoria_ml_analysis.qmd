@@ -1,0 +1,679 @@
+---
+title: "Valdoria ML Analysis Notebook"
+format:
+  html:
+    toc: true
+    code-fold: true
+    df-print: paged
+jupyter: python3
+---
+
+::: {.callout-note}
+This notebook is exploratory. The exported data currently cover only 3 sessions, so every supervised result is evaluated with session-held-out splits when possible. If a package or split is unavailable, the notebook falls back to descriptive summaries instead of failing.
+:::
+
+## Setup
+
+```{python}
+#| warning: false
+#| message: false
+
+from pathlib import Path
+import math
+import warnings
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+try:
+    from IPython.display import display
+except Exception:
+    def display(*args, **kwargs):  # pragma: no cover - notebook fallback
+        for item in args:
+            print(item)
+
+try:
+    from ml_analysis_helpers import load_tables, build_analysis_panels, session_folds
+    helper_available = True
+    helper_error = None
+    tables = load_tables("experiment_2")
+    panels = build_analysis_panels(tables)
+except Exception as exc:
+    helper_available = False
+    helper_error = exc
+    tables = {}
+    panels = {}
+
+try:
+    from sklearn.ensemble import IsolationForest, RandomForestClassifier, RandomForestRegressor
+    from sklearn.linear_model import LogisticRegression, Ridge
+    from sklearn.metrics import accuracy_score, mean_absolute_error, r2_score, roc_auc_score
+    from sklearn.metrics.pairwise import cosine_similarity
+    sklearn_available = True
+except Exception as exc:
+    sklearn_available = False
+    sklearn_error = exc
+
+try:
+    from lightgbm import LGBMClassifier, LGBMRegressor
+    lightgbm_available = True
+except Exception as exc:
+    lightgbm_available = False
+    lightgbm_error = exc
+
+try:
+    import shap
+    shap_available = True
+except Exception as exc:
+    shap_available = False
+    shap_error = exc
+
+try:
+    from econml.dml import CausalForestDML
+    econml_available = True
+except Exception as exc:
+    econml_available = False
+    econml_error = exc
+
+pd.set_option("display.max_columns", 120)
+pd.set_option("display.width", 140)
+np.random.seed(42)
+warnings.filterwarnings("ignore", category=FutureWarning)
+warnings.filterwarnings("ignore", category=UserWarning)
+
+
+def existing_cols(frame, candidates):
+    return [col for col in candidates if col in frame.columns]
+
+
+def maybe_panel(name):
+    panel = panels.get(name)
+    if panel is None:
+        return pd.DataFrame()
+    return panel.copy()
+
+
+def loso_folds(frame, session_col="session_id"):
+    if helper_available:
+        try:
+            folds = list(session_folds(frame))
+            if folds:
+                return folds
+        except Exception:
+            pass
+
+    if session_col not in frame.columns:
+        return []
+
+    session_ids = [sid for sid in pd.unique(frame[session_col].dropna())]
+    if len(session_ids) < 2:
+        return []
+
+    folds = []
+    for sid in session_ids:
+        test_idx = frame.index[frame[session_col] == sid].to_numpy()
+        train_idx = frame.index[frame[session_col] != sid].to_numpy()
+        if len(train_idx) and len(test_idx):
+            folds.append((train_idx, test_idx))
+    return folds
+
+
+def one_hot(frame, cols):
+    if not cols:
+        return frame.copy()
+    return pd.get_dummies(frame, columns=cols, drop_first=True, dummy_na=False)
+
+
+def numeric_frame(frame, cols):
+    out = frame[cols].copy()
+    for col in out.columns:
+        out[col] = pd.to_numeric(out[col], errors="coerce")
+    return out
+
+
+def safe_mean(series):
+    series = pd.to_numeric(series, errors="coerce")
+    return float(series.mean()) if series.notna().any() else np.nan
+
+
+def summarize_model_runs(df):
+    if df.empty:
+        return pd.DataFrame()
+    numeric_cols = [col for col in df.columns if col not in {"fold"}]
+    return df[numeric_cols].copy()
+
+
+if helper_available:
+    session_count = tables.get("sessions", pd.DataFrame()).shape[0]
+    market_count = tables.get("markets", pd.DataFrame()).shape[0]
+    round_count = tables.get("rounds", pd.DataFrame()).shape[0]
+    trade_count = tables.get("trades", pd.DataFrame()).shape[0]
+    display(
+        pd.DataFrame(
+            [
+                {"table": "sessions", "rows": session_count},
+                {"table": "markets", "rows": market_count},
+                {"table": "rounds", "rows": round_count},
+                {"table": "trades", "rows": trade_count},
+            ]
+        )
+    )
+else:
+    print(f"Helper import failed, so the notebook is in descriptive-only mode: {helper_error}")
+```
+
+## Data View
+
+```{python}
+if helper_available:
+    trader_panel = maybe_panel("trader_panel")
+    round_panel = maybe_panel("round_panel")
+    crra_panel = maybe_panel("crra_panel")
+    trade_panel = maybe_panel("trade_panel")
+
+    display(pd.DataFrame(
+        [
+            {"panel": "trader_panel", "rows": len(trader_panel), "columns": len(trader_panel.columns)},
+            {"panel": "round_panel", "rows": len(round_panel), "columns": len(round_panel.columns)},
+            {"panel": "crra_panel", "rows": len(crra_panel), "columns": len(crra_panel.columns)},
+            {"panel": "trade_panel", "rows": len(trade_panel), "columns": len(trade_panel.columns)},
+        ]
+    ))
+else:
+    trader_panel = pd.DataFrame()
+    round_panel = pd.DataFrame()
+    crra_panel = pd.DataFrame()
+    trade_panel = pd.DataFrame()
+
+if not helper_available:
+    print("The helper module was unavailable at render time, so the notebook sections below remain as a guided scaffold.")
+```
+
+## 1. Role Detection and Mispricing
+
+The first question is whether behavior-only signals can recover the role structure well enough to separate informed from uninformed trading. The target is `is_informed`; the features are intentionally behavioral and market-context driven rather than direct role labels.
+
+```{python}
+role_feature_candidates = [
+    "avg_abs_price_impact",
+    "directional_accuracy",
+    "avg_entry_deviation_from_benchmark",
+    "yes_ratio",
+    "avg_quantity",
+    "trade_count",
+    "stage",
+    "market_number",
+]
+
+role_results = pd.DataFrame()
+role_feature_cols = existing_cols(trader_panel, role_feature_candidates)
+
+if helper_available and not trader_panel.empty and "is_informed" in trader_panel.columns:
+    role_df = trader_panel.copy().reset_index(drop=True)
+    if "session_id" not in role_df.columns:
+        print("trader_panel is missing session_id, so leave-one-session-out evaluation cannot run.")
+    else:
+        role_df = role_df.dropna(subset=["is_informed"])
+        role_df["is_informed"] = role_df["is_informed"].astype(int)
+        folds = loso_folds(role_df)
+        feature_frame = numeric_frame(role_df, role_feature_cols)
+        feature_frame = feature_frame.fillna(feature_frame.median(numeric_only=True))
+
+        if not role_feature_cols:
+            print("No role features were available in trader_panel.")
+        elif len(folds) < 2 or role_df["is_informed"].nunique() < 2:
+            print("Not enough session diversity or class balance for a held-out classifier.")
+        else:
+            fold_rows = []
+            for fold_id, (train_idx, test_idx) in enumerate(folds, start=1):
+                X_train = feature_frame.iloc[train_idx]
+                X_test = feature_frame.iloc[test_idx]
+                y_train = role_df.iloc[train_idx]["is_informed"]
+                y_test = role_df.iloc[test_idx]["is_informed"]
+
+                if y_train.nunique() < 2 or y_test.nunique() < 1:
+                    continue
+
+                if lightgbm_available:
+                    clf = LGBMClassifier(
+                        n_estimators=200,
+                        learning_rate=0.05,
+                        max_depth=-1,
+                        subsample=0.9,
+                        colsample_bytree=0.9,
+                        random_state=42,
+                    )
+                elif sklearn_available:
+                    clf = LogisticRegression(
+                        penalty="l1",
+                        solver="liblinear",
+                        max_iter=2000,
+                    )
+                else:
+                    clf = None
+
+                if clf is None:
+                    continue
+
+                clf.fit(X_train, y_train)
+                if hasattr(clf, "predict_proba"):
+                    y_score = clf.predict_proba(X_test)[:, 1]
+                else:
+                    y_score = clf.predict(X_test)
+                y_pred = (y_score >= 0.5).astype(int)
+
+                fold_rows.append(
+                    {
+                        "fold": fold_id,
+                        "test_sessions": int(role_df.iloc[test_idx]["session_id"].nunique()),
+                        "n_test": len(test_idx),
+                        "accuracy": accuracy_score(y_test, y_pred),
+                        "auc": roc_auc_score(y_test, y_score) if y_test.nunique() > 1 else np.nan,
+                    }
+                )
+
+            role_results = summarize_model_runs(pd.DataFrame(fold_rows))
+            if not role_results.empty:
+                display(role_results)
+                print(
+                    f"Mean accuracy: {role_results['accuracy'].mean():.3f} | "
+                    f"Mean AUC: {role_results['auc'].mean():.3f}"
+                )
+            else:
+                print("No valid fold fit completed for the role classifier.")
+
+            if lightgbm_available and shap_available and not role_results.empty:
+                final_X = feature_frame
+                final_y = role_df["is_informed"]
+                final_model = LGBMClassifier(
+                    n_estimators=200,
+                    learning_rate=0.05,
+                    max_depth=-1,
+                    subsample=0.9,
+                    colsample_bytree=0.9,
+                    random_state=42,
+                )
+                final_model.fit(final_X, final_y)
+                shap_sample = final_X.sample(min(len(final_X), 120), random_state=42) if len(final_X) > 0 else final_X
+                explainer = shap.TreeExplainer(final_model)
+                shap_values = explainer.shap_values(shap_sample)
+                if isinstance(shap_values, list):
+                    shap_values = shap_values[-1]
+                shap.summary_plot(shap_values, shap_sample, show=False)
+                plt.title("Role detection SHAP summary")
+                plt.tight_layout()
+                plt.show()
+else:
+    print("Role detection section skipped because the helper panels are unavailable.")
+```
+
+### Mispricing summary
+
+```{python}
+if helper_available and not round_panel.empty and "abs_deviation_benchmark" in round_panel.columns:
+    round_summary = round_panel.copy()
+    round_cols = existing_cols(
+        round_summary,
+        [
+            "abs_deviation_benchmark",
+            "rei",
+            "round_number",
+            "stage",
+            "whale_volume_share",
+            "informed_trade_share",
+            "avg_delivered_posterior",
+            "aggregation_gap",
+            "round_volume",
+            "trade_count",
+        ],
+    )
+    display(round_summary[round_cols].describe(include="all").transpose())
+else:
+    print("Round-level mispricing summary is unavailable until the helper panel is built.")
+```
+
+## 2. Return Heterogeneity
+
+The return analysis uses the CRRA-compatible `return_ratio` target when it is present in the helper panel. The goal is not to claim a structural effect from three sessions; it is to see whether the exported data carry a stable enough signal to justify a later, larger confirmatory design.
+
+```{python}
+return_feature_candidates = [
+    "is_informed",
+    "is_whale",
+    "stage",
+    "switch_point",
+    "directional_accuracy",
+    "avg_entry_deviation_from_benchmark",
+    "trade_count",
+    "avg_quantity",
+]
+
+return_results = pd.DataFrame()
+return_feature_cols = existing_cols(crra_panel, return_feature_candidates)
+
+if helper_available and not crra_panel.empty and "return_ratio" in crra_panel.columns:
+    return_df = crra_panel.copy().reset_index(drop=True).dropna(subset=["return_ratio"])
+    if "session_id" not in return_df.columns:
+        print("crra_panel is missing session_id, so leave-one-session-out evaluation cannot run.")
+    else:
+        folds = loso_folds(return_df)
+        X = numeric_frame(return_df, return_feature_cols).fillna(0.0)
+        y = pd.to_numeric(return_df["return_ratio"], errors="coerce")
+
+        if not return_feature_cols:
+            print("No return features were available in crra_panel.")
+        elif len(folds) < 2 or len(return_df) < 8:
+            print("Not enough data for a stable held-out return model, so the section stays descriptive.")
+        else:
+            fold_rows = []
+            for fold_id, (train_idx, test_idx) in enumerate(folds, start=1):
+                X_train = X.iloc[train_idx]
+                X_test = X.iloc[test_idx]
+                y_train = y.iloc[train_idx]
+                y_test = y.iloc[test_idx]
+
+                if y_train.notna().sum() < 4 or y_test.notna().sum() < 1:
+                    continue
+
+                if lightgbm_available:
+                    reg = LGBMRegressor(
+                        n_estimators=250,
+                        learning_rate=0.05,
+                        subsample=0.9,
+                        colsample_bytree=0.9,
+                        random_state=42,
+                    )
+                elif sklearn_available:
+                    reg = Ridge(alpha=1.0)
+                else:
+                    reg = None
+
+                if reg is None:
+                    continue
+
+                reg.fit(X_train, y_train)
+                pred = reg.predict(X_test)
+                fold_rows.append(
+                    {
+                        "fold": fold_id,
+                        "n_test": len(test_idx),
+                        "mae": mean_absolute_error(y_test, pred),
+                        "r2": r2_score(y_test, pred) if y_test.nunique() > 1 else np.nan,
+                    }
+                )
+
+            return_results = summarize_model_runs(pd.DataFrame(fold_rows))
+            if not return_results.empty:
+                display(return_results)
+                print(
+                    f"Mean MAE: {return_results['mae'].mean():.4f} | "
+                    f"Mean R²: {return_results['r2'].mean():.4f}"
+                )
+            else:
+                print("No valid fold fit completed for the return model.")
+
+            if lightgbm_available and shap_available and not return_results.empty:
+                final_model = LGBMRegressor(
+                    n_estimators=250,
+                    learning_rate=0.05,
+                    subsample=0.9,
+                    colsample_bytree=0.9,
+                    random_state=42,
+                )
+                final_model.fit(X, y)
+                shap_sample = X.sample(min(len(X), 120), random_state=42) if len(X) > 0 else X
+                explainer = shap.TreeExplainer(final_model)
+                shap_values = explainer.shap_values(shap_sample)
+                shap.summary_plot(shap_values, shap_sample, show=False)
+                plt.title("Return heterogeneity SHAP summary")
+                plt.tight_layout()
+                plt.show()
+else:
+    print("Return heterogeneity section skipped because the helper panel is unavailable.")
+```
+
+## 3. Trade Anomaly Detection
+
+This section looks for trade-level outliers using the anomaly features provided by the helper panel. The intent is exploratory triage, not fraud accusation.
+
+```{python}
+anomaly_feature_candidates = [
+    "quantity_zscore",
+    "impact_zscore_within_round",
+    "entry_deviation_from_benchmark",
+    "cumulative_trade_seq",
+    "stage",
+    "trade_count",
+]
+
+anomaly_feature_cols = existing_cols(trade_panel, anomaly_feature_candidates)
+
+if helper_available and not trade_panel.empty:
+    anomaly_df = trade_panel.copy()
+    if not anomaly_feature_cols:
+        print("No anomaly features were available in trade_panel.")
+    elif sklearn_available and len(anomaly_df) >= 20:
+        X = numeric_frame(anomaly_df, anomaly_feature_cols).fillna(0.0)
+        iso = IsolationForest(
+            n_estimators=300,
+            contamination="auto",
+            random_state=42,
+        )
+        iso.fit(X)
+        anomaly_df["anomaly_score"] = -iso.decision_function(X)
+        top_anomalies = anomaly_df.sort_values("anomaly_score", ascending=False)
+        display(
+            top_anomalies[
+                existing_cols(
+                    top_anomalies,
+                    [
+                        "participant_id",
+                        "session_id",
+                        "market_id",
+                        "round_id",
+                        "stage",
+                        "role_tier",
+                        "direction",
+                        "quantity",
+                        "price_before",
+                        "price_after",
+                        "anomaly_score",
+                    ],
+                )
+            ].head(15)
+        )
+
+        if "stage" in top_anomalies.columns:
+            stage_score = top_anomalies.groupby("stage")["anomaly_score"].mean().reset_index()
+            display(stage_score)
+
+        if "role_tier" in top_anomalies.columns:
+            role_score = top_anomalies.groupby("role_tier")["anomaly_score"].mean().reset_index()
+            display(role_score)
+    else:
+        print("Isolation forest is unavailable or the trade sample is too small, so the section remains descriptive.")
+        display(anomaly_df.head(12))
+else:
+    print("Trade anomaly detection section skipped because the helper panel is unavailable.")
+```
+
+## 4. Strategy Consistency
+
+Strategy consistency is summarized by comparing each participant's behavioral vectors across sessions. When a participant only appears once, the notebook reports that the repeated-measures signal is not available rather than forcing a misleading similarity estimate.
+
+```{python}
+strategy_feature_candidates = [
+    "avg_abs_price_impact",
+    "directional_accuracy",
+    "avg_entry_deviation_from_benchmark",
+    "yes_ratio",
+    "avg_quantity",
+    "trade_count",
+]
+
+strategy_feature_cols = existing_cols(trader_panel, strategy_feature_candidates)
+
+if helper_available and not trader_panel.empty and "participant_id" in trader_panel.columns:
+    strategy_df = trader_panel.copy()
+    if "session_id" not in strategy_df.columns:
+        print("trader_panel is missing session_id, so session-level consistency cannot be computed.")
+    else:
+        if strategy_feature_cols:
+            participant_session_vectors = (
+                strategy_df.groupby(["participant_id", "session_id"], as_index=False)[strategy_feature_cols]
+                .mean(numeric_only=True)
+            )
+            repeated_counts = participant_session_vectors.groupby("participant_id")["session_id"].nunique()
+            repeated_ids = repeated_counts[repeated_counts > 1].index.tolist()
+
+            if repeated_ids and sklearn_available:
+                rows = []
+                for pid in repeated_ids:
+                    subset = participant_session_vectors[participant_session_vectors["participant_id"] == pid].sort_values("session_id")
+                    vecs = numeric_frame(subset, strategy_feature_cols).fillna(0.0)
+                    if len(vecs) < 2:
+                        continue
+                    sim = cosine_similarity(vecs)
+                    upper = sim[np.triu_indices_from(sim, k=1)]
+                    rows.append(
+                        {
+                            "participant_id": pid,
+                            "session_pairs": len(upper),
+                            "mean_cosine_similarity": float(np.nanmean(upper)) if len(upper) else np.nan,
+                            "min_cosine_similarity": float(np.nanmin(upper)) if len(upper) else np.nan,
+                        }
+                    )
+                strategy_summary = pd.DataFrame(rows)
+                if not strategy_summary.empty:
+                    display(strategy_summary.sort_values("mean_cosine_similarity", ascending=False))
+            elif repeated_ids and not sklearn_available:
+                print("Repeated participants exist, but sklearn is unavailable so cosine similarity cannot be computed.")
+            else:
+                print("No participant appears in more than one session, so strategy consistency is summarized descriptively.")
+                display(participant_session_vectors.head(12))
+        else:
+            print("No strategy features were available in trader_panel.")
+else:
+    print("Strategy consistency section skipped because the helper panel is unavailable.")
+```
+
+## 5. Exploratory Causal Moderation
+
+The final section asks whether the estimated return advantage of being informed varies with risk tolerance, whale status, and trading intensity. This is explicitly exploratory because the sample is very small and the design was not powered for causal identification.
+
+```{python}
+causal_feature_candidates = [
+    "switch_point",
+    "is_whale",
+    "stage",
+    "trade_count",
+]
+
+causal_feature_cols = existing_cols(crra_panel, causal_feature_candidates)
+
+if helper_available and not crra_panel.empty and "return_ratio" in crra_panel.columns and "is_informed" in crra_panel.columns:
+    causal_df = crra_panel.copy().reset_index(drop=True).dropna(subset=["return_ratio", "is_informed"])
+    causal_summary = pd.DataFrame()
+    if "session_id" not in causal_df.columns:
+        print("crra_panel is missing session_id, so the causal section cannot use session-aware splitting.")
+    else:
+        if not causal_feature_cols:
+            print("No causal moderation features were available in crra_panel.")
+        elif len(causal_df) < 12 or causal_df["is_informed"].nunique() < 2:
+            print("The sample is too small or the treatment is not variable enough for a causal model.")
+        else:
+            X = causal_df[causal_feature_cols].copy()
+            for col in X.columns:
+                X[col] = pd.to_numeric(X[col], errors="coerce")
+            for col in X.columns:
+                if X[col].dtype == bool:
+                    X[col] = X[col].astype(int)
+            X = X.fillna(X.median(numeric_only=True)).fillna(0.0)
+            Y = pd.to_numeric(causal_df["return_ratio"], errors="coerce").to_numpy()
+            T = pd.to_numeric(causal_df["is_informed"], errors="coerce").fillna(0).astype(int).to_numpy()
+
+            if econml_available and sklearn_available:
+                try:
+                    model_y = RandomForestRegressor(n_estimators=100, min_samples_leaf=4, random_state=42)
+                    model_t = RandomForestClassifier(n_estimators=100, min_samples_leaf=4, random_state=42)
+                    cf = CausalForestDML(
+                        model_y=model_y,
+                        model_t=model_t,
+                        n_estimators=200,
+                        min_samples_leaf=5,
+                        min_samples_split=10,
+                        max_depth=4,
+                        discrete_treatment=True,
+                        cv=2,
+                        random_state=42,
+                    )
+                    cf.fit(Y, T, X=X)
+
+                    profile_rows = []
+                    profile_source = X.copy()
+                    if len(profile_source) > 8:
+                        profile_source = profile_source.sample(8, random_state=42)
+                    for idx, row in profile_source.iterrows():
+                        x_row = row.to_frame().T
+                        effect = cf.effect(x_row)[0]
+                        lo, hi = cf.effect_interval(x_row)
+                        profile_rows.append(
+                            {
+                                "profile_index": int(idx),
+                                "effect": float(effect),
+                                "ci_low": float(lo[0]),
+                                "ci_high": float(hi[0]),
+                            }
+                        )
+
+                    causal_summary = pd.DataFrame(profile_rows)
+                    display(causal_summary)
+                    print("Interpretation: these intervals are exploratory associations, not confirmatory causal estimates.")
+                except Exception as exc:
+                    print(f"Causal forest fit failed, so the notebook falls back to a descriptive moderator table: {exc}")
+            else:
+                print("econml or sklearn is unavailable, so the causal moderation section falls back to descriptives.")
+
+            if not econml_available or not sklearn_available or 'causal_summary' not in locals() or causal_summary.empty:
+                fallback_rows = []
+                moderator_for_bins = "switch_point" if "switch_point" in X.columns else None
+                if moderator_for_bins is not None and X[moderator_for_bins].nunique(dropna=True) > 1:
+                    bins = pd.qcut(pd.to_numeric(X[moderator_for_bins], errors="coerce"), q=min(4, X[moderator_for_bins].nunique()), duplicates="drop")
+                    bins_series = pd.Series(bins, index=causal_df.index)
+                    for label, group_idx in bins_series.groupby(bins_series).groups.items():
+                        group = causal_df.loc[group_idx]
+                        treated = group.loc[group["is_informed"] == 1, "return_ratio"]
+                        control = group.loc[group["is_informed"] == 0, "return_ratio"]
+                        if len(treated) and len(control):
+                            diff = treated.mean() - control.mean()
+                            boot = []
+                            if len(group) >= 4:
+                                for _ in range(200):
+                                    sample = group.sample(len(group), replace=True, random_state=np.random.randint(0, 2**32 - 1))
+                                    t_mean = sample.loc[sample["is_informed"] == 1, "return_ratio"].mean()
+                                    c_mean = sample.loc[sample["is_informed"] == 0, "return_ratio"].mean()
+                                    if pd.notna(t_mean) and pd.notna(c_mean):
+                                        boot.append(t_mean - c_mean)
+                            ci_low = float(np.nanpercentile(boot, 2.5)) if boot else np.nan
+                            ci_high = float(np.nanpercentile(boot, 97.5)) if boot else np.nan
+                            fallback_rows.append(
+                                {
+                                    "switch_point_bin": str(label),
+                                    "treated_minus_control": float(diff),
+                                    "ci_low": ci_low,
+                                    "ci_high": ci_high,
+                                    "n": int(len(group)),
+                                }
+                            )
+                if fallback_rows:
+                    display(pd.DataFrame(fallback_rows))
+                else:
+                    print("No stable fallback moderation table could be formed.")
+else:
+    print("Causal moderation section skipped because the helper panel is unavailable.")
+```
+
+## Notes
+
+The notebook is designed to be re-run once the helper module is in place. If optional packages such as `lightgbm`, `shap`, or `econml` are missing, the guarded sections should still render with descriptive fallback text rather than aborting the whole analysis.

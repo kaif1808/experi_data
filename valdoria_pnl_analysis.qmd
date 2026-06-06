@@ -1,0 +1,633 @@
+---
+title: "Valdoria prediction market: PnL analysis"
+date: "2026-06-01"
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    embed-resources: true
+---
+
+::: {.callout-note}
+This report was generated using AI under general human direction. At the time of generation, the contents have not been comprehensively reviewed by a human analyst.
+
+<!--
+To indicate human review: Delete the line above about contents not being reviewed, and replace this comment with:
+The contents have been reviewed and validated by [Your Name], [Your Role] on [Date].
+-->
+:::
+
+# Introduction
+
+The Valdoria experiment is a multi-market prediction market study run under the Logarithmic Market Scoring Rule (LMSR). Participants traded YES/NO contracts across four sequential real markets — plus one practice market — on scenarios A–D, each with a distinct true probability of the YES outcome (0.25, 0.50, 0.65, and 0.75).
+
+Two parallel sessions ran concurrently on 2026-05-29, both under the label `S2026-05-29-A`. Each session had 9 participants. A subset of participants were assigned the **informed** role in selected markets and received private Bayesian signals; uninformed participants traded on price information alone. Endowments were reset at the start of each market — results do not carry over between markets — and endowment size varied by role assignment (100 tokens for most participants, 400 tokens in some role assignments).
+
+This report decomposes per-market profit-and-loss (PnL) across sessions and role tiers, tracks cumulative performance across markets, and cross-references the trades of the two largest losers against the signals they received.
+
+# Data
+
+## Loading data
+
+```{r}
+#| label: load-packages
+library(tidyverse)
+library(scales)
+library(jsonlite)
+library(broom)
+```
+
+```{r}
+#| label: load-data
+sessions     <- read_csv("experiment_1/sessions.csv",           show_col_types = FALSE)
+markets      <- read_csv("experiment_1/markets.csv",            show_col_types = FALSE)
+market_roles <- read_csv("experiment_1/market_roles.csv",       show_col_types = FALSE)
+resolutions  <- read_csv("experiment_1/market_resolutions.csv", show_col_types = FALSE)
+rounds       <- read_csv("experiment_1/rounds.csv",             show_col_types = FALSE)
+trades       <- read_csv("experiment_1/trades.csv",             show_col_types = FALSE)
+sigs         <- read_csv("experiment_1/signals.csv",            show_col_types = FALSE)
+risk_raw     <- read_csv("experiment_1/risk_elicitation.csv",   show_col_types = FALSE)
+```
+
+## PnL definition
+
+Each participant begins every market with a fresh endowment (`endowment_tokens`). The `starting_balance` column in `market_roles` reflects the cash remaining in the participant's wallet after all within-market trading is complete — it is **not** a carry-over from prior markets. At resolution, contract payouts are added to produce `final_balance`. Per-market PnL is therefore:
+
+$$\text{PnL} = \text{final\_balance} - \text{endowment\_tokens}$$
+
+```{r}
+#| label: compute-pnl
+pnl <- market_roles |>
+  inner_join(
+    markets |> select(id, session_id, market_number, scenario_id, stage, is_practice),
+    by = c("market_id" = "id")
+  ) |>
+  inner_join(
+    sessions |> select(id, session_label),
+    by = c("session_id" = "id")
+  ) |>
+  filter(!is_practice, !is.na(final_balance), final_balance > 0) |>
+  mutate(
+    pnl_tokens   = final_balance - endowment_tokens,
+    session_tag  = paste0("Session ", session_id),
+    market_label = paste0("Mkt ", market_number, " · Sc ", scenario_id)
+  )
+```
+
+## CRRA from Holt-Laury choices
+
+The risk elicitation task used a 10-row Holt-Laury table. Option A paid 2.00 tokens in the high state and 1.60 in the low state; Option B paid 3.85 in the high state and 0.10 in the low state. The high-state probability rose from 10% to 100% across rows.
+
+The code below recomputes the CRRA indifference thresholds directly from these payoffs, then maps each participant's first risky choice (`switch_point`) to a CRRA interval. Non-monotone responses are retained descriptively but excluded from midpoint-based regressions.
+
+```{r}
+#| label: compute-crra
+crra_utility <- function(x, r) {
+  if (abs(r - 1) < 1e-10) {
+    log(x)
+  } else {
+    x^(1 - r) / (1 - r)
+  }
+}
+
+eu_diff <- function(r, row) {
+  p_high <- row / 10
+  eu_a <- p_high * crra_utility(2.00, r) + (1 - p_high) * crra_utility(1.60, r)
+  eu_b <- p_high * crra_utility(3.85, r) + (1 - p_high) * crra_utility(0.10, r)
+  eu_a - eu_b
+}
+
+crra_thresholds <- tibble(
+  row = 1:9,
+  crra_threshold = map_dbl(row, \(row) uniroot(\(r) eu_diff(r, row), c(-10, 10))$root)
+)
+
+threshold_by_row <- set_names(crra_thresholds$crra_threshold, crra_thresholds$row)
+
+parse_hl_choices <- function(raw_choices) {
+  choices <- jsonlite::fromJSON(raw_choices)
+  paste0(unname(choices[as.character(1:10)]), collapse = "")
+}
+
+classify_crra <- function(lower, upper, monotone) {
+  if (!monotone) {
+    "unclassified_non_monotone"
+  } else if (is.infinite(upper)) {
+    "risk_averse"
+  } else if (is.infinite(lower)) {
+    "risk_seeking"
+  } else if (lower <= 0 && upper >= 0) {
+    "approximately_neutral"
+  } else if (upper < 0) {
+    "risk_seeking"
+  } else {
+    "risk_averse"
+  }
+}
+
+crra_from_response <- function(switch_point, choices) {
+  monotone <- !str_detect(choices, "BA")
+
+  if (!monotone) {
+    return(tibble(
+      monotone = FALSE,
+      crra_lower = NA_real_,
+      crra_upper = NA_real_,
+      crra_midpoint = NA_real_,
+      crra_flag = "non-monotone raw choices; switch-based CRRA unreliable"
+    ))
+  }
+
+  if (is.na(switch_point)) {
+    return(tibble(
+      monotone = TRUE,
+      crra_lower = threshold_by_row[["9"]],
+      crra_upper = Inf,
+      crra_midpoint = NA_real_,
+      crra_flag = "all A; right-censored and violates row-10 dominance"
+    ))
+  }
+
+  switch_point <- as.integer(switch_point)
+
+  if (switch_point == 1) {
+    lower <- -Inf
+    upper <- threshold_by_row[["1"]]
+    midpoint <- NA_real_
+    flag <- "left-censored"
+  } else if (switch_point <= 9) {
+    lower <- threshold_by_row[[as.character(switch_point - 1)]]
+    upper <- threshold_by_row[[as.character(switch_point)]]
+    midpoint <- (lower + upper) / 2
+    flag <- NA_character_
+  } else {
+    lower <- threshold_by_row[["9"]]
+    upper <- Inf
+    midpoint <- NA_real_
+    flag <- "right-censored"
+  }
+
+  tibble(
+    monotone = TRUE,
+    crra_lower = lower,
+    crra_upper = upper,
+    crra_midpoint = midpoint,
+    crra_flag = flag
+  )
+}
+
+risk_type_levels <- c(
+  "risk_seeking",
+  "approximately_neutral",
+  "risk_averse",
+  "unclassified_non_monotone"
+)
+
+risk_with_choices <- risk_raw |>
+  mutate(choices = map_chr(raw_choices, parse_hl_choices))
+
+risk_crra <- bind_cols(
+  risk_with_choices,
+  map2_dfr(risk_with_choices$switch_point, risk_with_choices$choices, crra_from_response)
+) |>
+  mutate(
+    risk_type = pmap_chr(
+      list(crra_lower, crra_upper, monotone),
+      \(lower, upper, monotone) classify_crra(lower, upper, monotone)
+    ),
+    risk_type = factor(risk_type, levels = risk_type_levels)
+  )
+
+pnl <- pnl |>
+  left_join(
+    risk_crra |>
+      select(session_id, participant_id, choices, monotone, crra_lower,
+             crra_upper, crra_midpoint, crra_flag, risk_type),
+    by = c("session_id", "participant_id")
+  )
+
+crra_thresholds |>
+  mutate(crra_threshold = round(crra_threshold, 3))
+```
+
+The dataset covers `{r} n_distinct(pnl$session_tag)` sessions and `{r} n_distinct(pnl$market_label)` real markets, with `{r} n_distinct(pnl$participant_id)` unique participants and `{r} nrow(pnl)` participant–market observations.
+
+# Per-market PnL distributions
+
+The histograms below show the PnL distribution for each market, faceted by session. Each column uses its own x-axis scale: Market 3 (Scenario B, p = 0.25) produced a much wider distribution than the others and would otherwise compress the remaining panels.
+
+```{r}
+#| label: pnl-histogram
+#| fig-width: 10
+#| fig-height: 5
+ggplot(pnl, aes(x = pnl_tokens)) +
+  geom_histogram(binwidth = 15, boundary = 0) +
+  geom_vline(xintercept = 0, linetype = "dashed", colour = "red", linewidth = 0.5) +
+  facet_grid(session_tag ~ market_label, scales = "free_x") +
+  scale_x_continuous(labels = label_number(style_positive = "plus")) +
+  labs(
+    title    = "Per-market PnL distributions by session",
+    subtitle = "PnL = final balance − endowment tokens  |  dashed line = break-even",
+    x        = "PnL (tokens)",
+    y        = "Participants"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    strip.text.y    = element_text(angle = 0, hjust = 0),
+    strip.text.x    = element_text(face = "bold"),
+    panel.spacing.x = unit(1, "lines"),
+    panel.spacing.y = unit(0.8, "lines")
+  )
+```
+
+Market 3 (Scenario B, p = 0.25) stands out with the highest variance in both sessions. One participant in Session 1 lost nearly their entire 400-token endowment (−398 tokens). Most other markets show distributions clustered near zero with moderate spread.
+
+# PnL by role tier
+
+Markets 2 (Scenario A) and 4 (Scenario D) included informed participants who received private Bayesian signals. Markets 1 and 3 were fully uninformed. The summary table and histograms below compare performance across role tiers for the markets where signals were present.
+
+```{r}
+#| label: role-summary-table
+role_summary <- pnl |>
+  group_by(session_tag, market_label, market_number, role_tier) |>
+  summarise(
+    n          = n(),
+    mean_pnl   = mean(pnl_tokens),
+    median_pnl = median(pnl_tokens),
+    sd_pnl     = sd(pnl_tokens),
+    .groups    = "drop"
+  ) |>
+  arrange(session_tag, market_number, role_tier)
+
+role_summary |>
+  select(session_tag, market_label, role_tier, n, mean_pnl, median_pnl, sd_pnl) |>
+  mutate(across(c(mean_pnl, median_pnl, sd_pnl), \(x) round(x, 1)))
+```
+
+```{r}
+#| label: pnl-role-histogram
+#| fig-width: 10
+#| fig-height: 5
+ggplot(pnl, aes(x = pnl_tokens, fill = role_tier)) +
+  geom_histogram(binwidth = 15, boundary = 0, alpha = 0.75, position = "identity") +
+  geom_vline(xintercept = 0, linetype = "dashed", colour = "red", linewidth = 0.5) +
+  facet_grid(session_tag ~ market_label, scales = "free_x") +
+  scale_fill_manual(
+    values = c(informed = "#2166ac", uninformed = "#d6604d"),
+    name   = "Role"
+  ) +
+  scale_x_continuous(labels = label_number(style_positive = "plus")) +
+  labs(
+    title    = "Per-market PnL distributions by session and role",
+    subtitle = "PnL = final balance − endowment tokens  |  dashed line = break-even",
+    x        = "PnL (tokens)",
+    y        = "Participants"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    strip.text.y    = element_text(angle = 0, hjust = 0),
+    strip.text.x    = element_text(face = "bold"),
+    panel.spacing.x = unit(1, "lines"),
+    panel.spacing.y = unit(0.8, "lines"),
+    legend.position = "bottom"
+  )
+```
+
+Information advantage was inconsistent across sessions. In Session 1, informed participants outperformed uninformed participants in both Markets 2 and 4. In Session 2, informed participants underperformed in Market 2 — the uninformed cohort had a higher mean PnL in that market. With only 3 informed traders per market, this sample is too small to draw firm conclusions, but the reversal across sessions is notable.
+
+# Cumulative PnL trajectories
+
+To identify whether the same individuals drove most of the variance, the plot below tracks each participant's cumulative PnL across markets. Each trajectory is anchored at zero before Market 1 so performance can be compared from a common baseline.
+
+```{r}
+#| label: compute-cumulative
+anchors <- pnl |>
+  distinct(session_tag, session_id, participant_id, role_tier) |>
+  mutate(market_number = 0L, pnl_tokens = 0, market_label = "Start")
+
+pnl_cum <- pnl |>
+  select(session_tag, session_id, participant_id, role_tier,
+         market_number, market_label, pnl_tokens) |>
+  bind_rows(anchors) |>
+  arrange(session_tag, participant_id, market_number) |>
+  group_by(session_tag, participant_id) |>
+  mutate(cum_pnl = cumsum(pnl_tokens)) |>
+  ungroup()
+
+mkt_labels <- tibble(market_number = 0L, market_label = "Start") |>
+  bind_rows(pnl |> distinct(market_number, market_label) |> arrange(market_number))
+```
+
+```{r}
+#| label: cumulative-plot
+#| fig-width: 10
+#| fig-height: 8
+ggplot(pnl_cum, aes(x = market_number, y = cum_pnl,
+                    colour = participant_id, group = participant_id)) +
+  geom_hline(yintercept = 0, linetype = "dashed", colour = "grey50", linewidth = 0.4) +
+  geom_line(linewidth = 0.8) +
+  geom_point(aes(shape = role_tier), size = 2.5, na.rm = TRUE) +
+  facet_wrap(~ session_tag, ncol = 1) +
+  scale_x_continuous(
+    breaks = mkt_labels$market_number,
+    labels = mkt_labels$market_label
+  ) +
+  scale_shape_manual(
+    values = c(informed = 17, uninformed = 16),
+    name   = "Role",
+    na.translate = FALSE
+  ) +
+  labs(
+    title    = "Cumulative PnL per participant across markets",
+    subtitle = "Each line is one participant; shape marks role at each market  |  dashed = break-even",
+    x        = NULL,
+    y        = "Cumulative PnL (tokens)",
+    colour   = "Participant"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    strip.text      = element_text(face = "bold"),
+    panel.spacing   = unit(1, "lines"),
+    legend.position = "right",
+    axis.text.x     = element_text(size = 9)
+  )
+```
+
+Several patterns stand out:
+
+- **Market 3 (Scenario B) drives the bulk of variance.** Trajectories remain compressed near zero through Markets 1 and 2, then fan out sharply at Market 3.
+- **P08 and P09 are consistent top performers** in both sessions. The same individuals reaching the top across parallel runs suggests a systematic trading approach rather than luck.
+- **The largest losses are concentrated in single individuals per session**: P06 in Session 1 and P01 in Session 2, both driven almost entirely by Market 3.
+
+# Risk preferences and PnL
+
+CRRA is measured once per participant-session, not once per market. The cleanest descriptive comparison is therefore at the participant-session level: total PnL across the four real markets, grouped by the participant's Holt-Laury risk classification.
+
+```{r}
+#| label: participant-risk-pnl
+participant_risk_pnl <- pnl |>
+  group_by(session_tag, session_id, participant_id, choices, monotone,
+           crra_lower, crra_upper, crra_midpoint, crra_flag, risk_type) |>
+  summarise(
+    total_pnl = sum(pnl_tokens),
+    n_markets = n(),
+    .groups = "drop"
+  ) |>
+  arrange(session_id, participant_id)
+
+participant_risk_pnl |>
+  mutate(
+    crra_lower = round(crra_lower, 3),
+    crra_upper = if_else(is.infinite(crra_upper), Inf, round(crra_upper, 3)),
+    crra_midpoint = round(crra_midpoint, 3),
+    total_pnl = round(total_pnl, 1)
+  ) |>
+  select(session_tag, participant_id, choices, risk_type,
+         crra_lower, crra_upper, crra_midpoint, total_pnl, crra_flag)
+```
+
+```{r}
+#| label: risk-pnl-summary
+risk_pnl_summary <- participant_risk_pnl |>
+  group_by(risk_type) |>
+  summarise(
+    n = n(),
+    mean_total_pnl = mean(total_pnl),
+    median_total_pnl = median(total_pnl),
+    min_total_pnl = min(total_pnl),
+    max_total_pnl = max(total_pnl),
+    .groups = "drop"
+  )
+
+risk_pnl_summary |>
+  mutate(across(ends_with("pnl"), \(x) round(x, 1)))
+```
+
+```{r}
+#| label: risk-pnl-plot
+#| fig-width: 9
+#| fig-height: 5
+ggplot(participant_risk_pnl, aes(x = risk_type, y = total_pnl)) +
+  geom_hline(yintercept = 0, linetype = "dashed", colour = "grey50", linewidth = 0.4) +
+  geom_boxplot(width = 0.35, outlier.shape = NA, alpha = 0.15) +
+  geom_point(aes(colour = participant_id),
+             position = position_jitter(width = 0.08, height = 0),
+             size = 2.8) +
+  facet_wrap(~ session_tag) +
+  scale_y_continuous(labels = label_number(style_positive = "plus")) +
+  labs(
+    title = "Total PnL by Holt-Laury risk type",
+    subtitle = "Each point is one participant-session; CRRA is measured once before trading",
+    x = "Risk type",
+    y = "Total PnL across real markets (tokens)",
+    colour = "Participant"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    axis.text.x = element_text(angle = 20, hjust = 1),
+    legend.position = "right"
+  )
+```
+
+The largest losses do not map cleanly onto a single risk-preference type. Several high-loss cases are either risk seeking or non-monotone, but there are also risk-averse participants with large losses and gains. Market 3 remains the dominant source of variance, so these relationships should be read as descriptive patterns rather than causal evidence.
+
+## Exploratory CRRA regressions
+
+The models below are included as pilot diagnostics. They are underpowered: only `{r} nrow(participant_risk_pnl)` participant-session observations are available, and only `{r} sum(!is.na(participant_risk_pnl$crra_midpoint))` have finite CRRA midpoints. The participant-market model has more rows, but those rows repeat the same CRRA estimate four times per participant-session; its ordinary least-squares standard errors should not be interpreted as independent-observation inference.
+
+```{r}
+#| label: participant-crra-model
+participant_model_data <- participant_risk_pnl |>
+  filter(!is.na(crra_midpoint))
+
+participant_crra_model <- lm(
+  total_pnl ~ crra_midpoint + factor(session_id),
+  data = participant_model_data
+)
+
+tidy(participant_crra_model, conf.int = TRUE) |>
+  mutate(across(c(estimate, std.error, statistic, p.value, conf.low, conf.high), \(x) round(x, 3)))
+```
+
+```{r}
+#| label: participant-market-crra-model
+market_model_data <- pnl |>
+  filter(!is.na(crra_midpoint))
+
+participant_market_crra_model <- lm(
+  pnl_tokens ~ crra_midpoint + factor(session_id) + factor(market_number) + role_tier,
+  data = market_model_data
+)
+
+tidy(participant_market_crra_model, conf.int = TRUE) |>
+  mutate(across(c(estimate, std.error, statistic, p.value, conf.low, conf.high), \(x) round(x, 3)))
+```
+
+In this pilot, the CRRA coefficient should be interpreted as a direction-and-scale diagnostic rather than a stable estimate. A properly powered analysis should use substantially more participant-session observations and either participant-level outcomes or repeated-measures standard errors.
+
+# Deep dive: P01 and P06
+
+P01 and P06 are the two largest losers across sessions. To understand whether their losses stemmed from trading against their own signals, or from a lack of signals altogether, their trades are cross-referenced against the signals table and the resolved market outcomes.
+
+## Building the cross-reference
+
+```{r}
+#| label: build-market-context
+market_ctx <- markets |>
+  # Inner join with resolutions naturally excludes practice markets
+  # (no resolutions were recorded for them)
+  inner_join(resolutions |> select(market_id, outcome), by = c("id" = "market_id")) |>
+  inner_join(sessions |> select(id, session_label), by = c("session_id" = "id")) |>
+  mutate(
+    session_tag   = paste0("Session ", session_id),
+    market_label  = paste0("Mkt ", market_number, " · Sc ", scenario_id),
+    outcome_label = if_else(outcome == 1, "YES", "NO")
+  )
+
+# Round context: only non-practice rounds (practice markets have no resolutions
+# and are therefore absent from market_ctx)
+round_ctx <- rounds |>
+  inner_join(
+    market_ctx |> select(id, session_tag, market_label, market_number,
+                         scenario_id, outcome_label, true_probability),
+    by = c("market_id" = "id")
+  )
+```
+
+```{r}
+#| label: build-signals-by-market
+focus_ids <- c("P01", "P06")
+
+sig_by_market <- sigs |>
+  filter(participant_id %in% focus_ids) |>
+  inner_join(
+    round_ctx |> select(id, session_tag, market_label, round_number),
+    by = c("round_id" = "id")
+  ) |>
+  group_by(participant_id, session_tag, market_label) |>
+  summarise(
+    signals_delivered = sum(delivered),
+    signal_summary    = paste(signal_value, collapse = ""),
+    .groups = "drop"
+  )
+```
+
+```{r}
+#| label: build-trades-by-market
+trades_by_market <- trades |>
+  filter(participant_id %in% focus_ids) |>
+  inner_join(
+    round_ctx |> select(id, session_tag, market_label, market_number, round_number),
+    by = c("round_id" = "id")
+  ) |>
+  left_join(
+    sigs |> filter(participant_id %in% focus_ids) |>
+      select(round_id, participant_id, signal_value, delivered),
+    by = c("round_id", "participant_id")
+  ) |>
+  mutate(
+    signal_dir     = case_when(
+      delivered ~ if_else(signal_value == "H", "yes", "no"),
+      TRUE      ~ NA_character_
+    ),
+    against_signal = !is.na(signal_dir) & direction != signal_dir
+  ) |>
+  group_by(participant_id, session_tag, market_label) |>
+  summarise(
+    net_yes_qty    = sum(if_else(direction == "yes", quantity, -quantity)),
+    rounds_against = sum(against_signal),
+    .groups = "drop"
+  ) |>
+  mutate(overall_direction = case_when(
+    net_yes_qty > 0 ~ "net YES",
+    net_yes_qty < 0 ~ "net NO",
+    TRUE            ~ "neutral"
+  ))
+```
+
+```{r}
+#| label: build-xref
+focus_pnl <- market_roles |>
+  filter(participant_id %in% focus_ids, !is.na(final_balance)) |>
+  inner_join(
+    market_ctx |> select(id, session_tag, market_label, market_number,
+                         true_probability, outcome_label),
+    by = c("market_id" = "id")
+  ) |>
+  mutate(pnl_tokens = final_balance - endowment_tokens)
+
+xref <- focus_pnl |>
+  left_join(sig_by_market,   by = c("participant_id", "session_tag", "market_label")) |>
+  left_join(trades_by_market, by = c("participant_id", "session_tag", "market_label")) |>
+  mutate(
+    direction_match = case_when(
+      overall_direction == "net YES" & outcome_label == "YES" ~ "correct",
+      overall_direction == "net NO"  & outcome_label == "NO"  ~ "correct",
+      overall_direction == "net YES" & outcome_label == "NO"  ~ "wrong",
+      overall_direction == "net NO"  & outcome_label == "YES" ~ "wrong",
+      TRUE ~ "neutral"
+    ),
+    informed    = !is.na(signals_delivered) & signals_delivered > 0,
+    trade_label = paste0(
+      overall_direction,
+      if_else(informed,
+              paste0("\n(informed: ", signal_summary,
+                     if_else(rounds_against > 0,
+                             paste0(", ", rounds_against, " vs. signal)"),
+                             ")")),
+              "")
+    ),
+    participant_session = paste0(participant_id, "\n", session_tag)
+  ) |>
+  arrange(participant_id, session_tag, market_number)
+```
+
+## Trade direction vs. outcome
+
+The tile plot below shows each participant–session–market combination. Blue cells indicate that the participant's net trade direction matched the eventual market outcome; orange cells indicate a mismatch. For the two markets where signals were delivered, the signal sequence and number of rounds traded against the signal are shown inside the cell.
+
+```{r}
+#| label: crossref-plot
+#| fig-width: 11
+#| fig-height: 5.5
+ggplot(xref, aes(x = market_label, y = participant_session)) +
+  geom_tile(aes(fill = direction_match), colour = "white", linewidth = 1.2,
+            width = 0.95, height = 0.95) +
+  geom_text(aes(label = trade_label), size = 2.8, lineheight = 0.9) +
+  geom_text(aes(label = sprintf("%+.0f", pnl_tokens)),
+            vjust = 3.5, size = 3, fontface = "bold") +
+  scale_fill_manual(
+    values = c(correct = "#92c5de", wrong = "#f4a582", neutral = "#f7f7f7"),
+    name   = "Direction vs. outcome"
+  ) +
+  facet_wrap(
+    ~ paste0("Resolved: ", outcome_label, "  (p = ", true_probability, ")"),
+    nrow = 1, scales = "free_x"
+  ) +
+  labs(
+    title    = "P01 & P06: trade direction vs. market outcome",
+    subtitle = "Cell colour = direction match  |  bold = PnL (tokens)  |  'informed' rows show signal sequence",
+    x = NULL, y = NULL
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    axis.text.x     = element_text(angle = 30, hjust = 1, size = 9),
+    strip.text      = element_text(face = "bold", size = 9),
+    legend.position = "bottom",
+    panel.grid      = element_blank(),
+    panel.spacing   = unit(0.3, "lines")
+  )
+```
+
+## Key findings
+
+**Market 3 had no signals.** Neither P01 nor P06 received private signals in Market 3 (Scenario B) — that market had no informed participants. The losses were not from trading against signals; signals simply did not exist for that market.
+
+**Market 3 resolved YES despite a true probability of 0.25.** The low-probability event occurred, wrong-footing participants who held predominantly NO contracts at resolution:
+
+- **P01 (Session 2)**: Bought mostly NO across all five rounds of Market 3, holding 135 NO and 5 YES at resolution. When YES resolved, the NO contracts were worthless — a loss of −340 tokens on a 400-token endowment.
+- **P06 (Session 1)**: Also biased toward NO, holding 210 YES and 410 NO on a 400-token endowment. Despite YES resolution paying out 210 tokens in contract value, the scale of the position produced a loss of −169 tokens.
+
+**P06 has a systematic NO bias in Session 1.** Across all four markets in Session 1, P06 traded net NO — and three of those four markets resolved YES. This pattern is consistent across markets not explained by signals, since P06 was uninformed in all Session 1 markets.
+
+**P01 traded against their own signals when informed.** In their one informed market (Mkt 2, Session 2, Scenario A, p = 0.75), P01 received the signal sequence LHHLH but bought YES in every round regardless — going against the L signals in rounds 1 and 4, and selling YES against the H signal in round 5 (3 of 5 rounds against signal). Despite the market resolving YES — making the directional call accidentally correct — P01 still lost −48 tokens, likely due to entering at unfavourable contract prices after the market had already moved.

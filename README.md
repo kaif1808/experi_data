@@ -2,6 +2,8 @@
 
 This repository contains the exported session data and analysis pipeline for the **Valdoria Prediction Market** experiment. It is a companion to the main experiment server repository, which runs the live sessions. Everything here is concerned with **reading and analysing** the data that the experiment produces; there is no server code in this repo.
 
+For the exploratory machine-learning pass over `experiment_2/`, see [`valdoria_ml_analysis.qmd`](valdoria_ml_analysis.qmd). That notebook covers role detection and mispricing, return heterogeneity, trade anomaly detection, strategy consistency, and exploratory causal moderation. It is explicitly framed as exploratory because the current exported sample is only 3 sessions, so the analysis relies on session-held-out evaluation where possible and avoids confirmatory claims.
+
 ---
 
 ## Experiment Overview
