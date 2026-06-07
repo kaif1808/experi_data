@@ -1,0 +1,4 @@
+component,specification
+sample_size,Power simulation required before confirmatory claims
+effect_size,Use design-specific minimum detectable effect
+causal_language_gate,Only after counterbalanced design and power evidence

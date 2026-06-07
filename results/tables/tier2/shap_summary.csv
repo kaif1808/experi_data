@@ -1,0 +1,12 @@
+feature,mean_abs_shap
+has_informed,1.072043117925631
+avg_quantity,0.6690481285633513
+avg_entry_deviation_from_benchmark,0.37688714515511196
+yes_ratio,0.34896209152100743
+trade_count,0.3283379325824661
+avg_abs_price_impact,0.1884112506848431
+directional_accuracy,0.16988329350373416
+stage,0.1600601040744815
+market_number,0.0
+has_whale,0.0
+has_both,0.0

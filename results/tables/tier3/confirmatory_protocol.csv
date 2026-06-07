@@ -1,0 +1,5 @@
+requirement,status,detail
+counterbalanced_stage_order,required,Stage order must be orthogonal to scenario order.
+counterbalanced_scenarios,required,Scenarios must rotate across participants and sessions.
+counterbalanced_role_assignments,required,Role assignments must be balanced before any causal terminology is used.
+pre_register_estimand,required,Confirmatory estimands need to be fixed before data collection.

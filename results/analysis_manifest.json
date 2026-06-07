@@ -1,0 +1,52 @@
+{
+  "confounds": {
+    "stage_market_order_perfect": true,
+    "stage_scenario_perfect": true,
+    "stage_true_probability_perfect": true
+  },
+  "counts": {
+    "markets": 12,
+    "participant_market_rows": 108,
+    "rounds": 60,
+    "sessions": 3,
+    "trades": 5626
+  },
+  "design_errors": [],
+  "design_warnings": [
+    "Filtered 3 practice markets from the canonical panels.",
+    "Observed perfect confounding between stage and scenario in the official sample.",
+    "Observed perfect confounding between stage and market order in the official sample.",
+    "Observed perfect confounding between stage and true probability in the official sample."
+  ],
+  "generated_at": "2026-06-07T14:34:12.415005+00:00",
+  "input_hashes": {
+    "debrief_responses": "f0a5bc54ba40e2d52420e00b1efe74b9a7f32be70ad0b46ee61a01f3433bc5a8",
+    "market_resolutions": "981edd3f3df145d034d4baddf064e301022c4b6f695dd89f6e658076b28ab792",
+    "market_roles": "b03f9c8251eb2df8b9fd3669376c2663d815f56ff6a01bd7c8ac84779b382612",
+    "markets": "e3b1430b9001b52286310034b882750d5cf826505d9c8f8a9b21bd2be132e477",
+    "participant_sessions": "f357a780baed200b925d2206467571b1edf75eb605b9e17b0fe32c67b1a82fb4",
+    "participants": "d0352b700965a7554f17593500ee5ec989817598e08f6b0920fbee9a0ba9a9a9",
+    "quiz_attempts": "c861b6d860a681ed8445f2121196163ab988bd93d436ef1199c3097f37a7b2e1",
+    "risk_elicitations": "95e07d58526e307ceb8b42805686852e1f0015aac4dba37c12c7bae269ba8b56",
+    "rounds": "a7c52055546a8126ac4411f71f762a65397ea8e944e448b1449448a48c8c5d33",
+    "sessions": "5ee95e97908259cbb38e5f120b16238b450067b15469d7791f645407894d9b3a",
+    "signals": "f59da5b6d98982bdc036f8ba3b816a97e3ba61dd5a49e6fa615fb0d14dbb6282",
+    "tournament_rankings": "cdfeab279abafc122ea3aa6f7e2a75ee3684dfe5ebdc7759d300eff1293a1473",
+    "trades": "07fc1fabcd11e1a93f25b69b73eeae73919577dcb9ad1ed3f60cb29a3dab1909"
+  },
+  "output_hashes": {
+    "crra_panel": "d7ae50e229e818e84fe4e8fd6de63af01faaca9636a62d496881debe81d0e039",
+    "market_panel": "238347f22dccd5b597e2bc28cbebef56e1fbec30055eca281fbe965214614064",
+    "round_panel": "d796ac02fa9c2e2082624943ae129d900108828d188b6a862def6585d696c21f",
+    "trade_panel": "f681080665f2c0561955b42f2a146e428da8ee8d477520ded7899d169e4b8e66",
+    "trader_panel": "a9494127c49e6dc619f4239b105047fb44a0c4d0b766e6c0a796ccbea45852c1"
+  },
+  "random_seed": 42,
+  "row_counts": {
+    "crra_panel": 108,
+    "market_panel": 12,
+    "round_panel": 60,
+    "trade_panel": 5626,
+    "trader_panel": 108
+  }
+}

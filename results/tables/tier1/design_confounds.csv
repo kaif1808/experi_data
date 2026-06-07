@@ -1,0 +1,5 @@
+stage,scenario_ids,market_numbers,true_probabilities,stage_scenario_perfect,stage_market_order_perfect,stage_true_probability_perfect
+1,C,1,0.5,TRUE,TRUE,TRUE
+2,A,2,0.75,TRUE,TRUE,TRUE
+3,B,3,0.25,TRUE,TRUE,TRUE
+4,D,4,0.65,TRUE,TRUE,TRUE

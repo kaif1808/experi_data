@@ -1,0 +1,3 @@
+model,r2,nobs
+pre_treatment_only,0.0169402709885218,104
+with_post_treatment_features,0.03906257402056901,100

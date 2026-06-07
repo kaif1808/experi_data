@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import ast
+import hashlib
+import json
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -94,6 +97,7 @@ def build_analysis_panels(tables: dict[str, pd.DataFrame]) -> dict[str, pd.DataF
     trade_detail = _build_trade_panel(trades, rounds, official_markets, market_roles)
     round_panel = _build_round_panel(rounds, trade_detail, signals, market_roles, official_markets)
     trader_panel = _build_trader_panel(trade_detail, market_roles, official_markets)
+    market_panel = _build_market_panel(official_markets, round_panel, trade_detail, market_roles, market_resolutions)
     crra_panel = _build_crra_panel(
         trader_panel,
         market_roles,
@@ -106,12 +110,178 @@ def build_analysis_panels(tables: dict[str, pd.DataFrame]) -> dict[str, pd.DataF
     )
 
     panels = {
+        "market_panel": market_panel.reset_index(drop=True),
         "trader_panel": trader_panel.reset_index(drop=True),
         "round_panel": round_panel.reset_index(drop=True),
         "crra_panel": crra_panel.reset_index(drop=True),
         "trade_panel": trade_detail.reset_index(drop=True),
     }
     return panels
+
+
+def participant_folds(panel: pd.DataFrame) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Return leave-one-participant-out folds for ``panel``."""
+
+    if panel.empty or "participant_id" not in panel.columns:
+        return []
+
+    participant_ids = pd.Index(panel["participant_id"].dropna().unique())
+    try:
+        participant_ids = participant_ids.sort_values()
+    except Exception:
+        participant_ids = pd.Index(sorted(participant_ids.astype(str).tolist()))
+
+    folds: list[tuple[np.ndarray, np.ndarray]] = []
+    for participant_id in participant_ids:
+        test_mask = panel["participant_id"] == participant_id
+        test_idx = np.flatnonzero(test_mask.to_numpy())
+        train_idx = np.flatnonzero((~test_mask).to_numpy())
+        if len(test_idx) and len(train_idx):
+            folds.append((train_idx, test_idx))
+    return folds
+
+
+def validate_analysis_design(tables: dict[str, pd.DataFrame], panels: dict[str, pd.DataFrame]) -> dict[str, Any]:
+    """Validate the exported experiment design and canonical panels."""
+
+    required_tables = {
+        "sessions",
+        "participants",
+        "participant_sessions",
+        "markets",
+        "rounds",
+        "trades",
+        "signals",
+        "market_roles",
+        "market_resolutions",
+        "risk_elicitations",
+        "quiz_attempts",
+        "debrief_responses",
+        "tournament_rankings",
+    }
+    required_panels = {"market_panel", "trader_panel", "round_panel", "crra_panel", "trade_panel"}
+
+    missing_tables = sorted(required_tables - set(tables))
+    missing_panels = sorted(required_panels - set(panels))
+
+    warnings: list[str] = []
+    errors: list[str] = []
+    confounds: dict[str, Any] = {}
+
+    if missing_tables:
+        errors.append(f"Missing required tables: {', '.join(missing_tables)}")
+    if missing_panels:
+        errors.append(f"Missing required panels: {', '.join(missing_panels)}")
+
+    counts = {
+        "sessions": int(tables.get("sessions", pd.DataFrame()).shape[0]),
+        "markets": int((panels.get("market_panel", pd.DataFrame()).shape[0] if "market_panel" in panels else 0)),
+        "rounds": int((panels.get("round_panel", pd.DataFrame()).shape[0] if "round_panel" in panels else 0)),
+        "participant_market_rows": int((panels.get("trader_panel", pd.DataFrame()).shape[0] if "trader_panel" in panels else 0)),
+        "trades": int((panels.get("trade_panel", pd.DataFrame()).shape[0] if "trade_panel" in panels else 0)),
+    }
+
+    if counts["sessions"] != 3:
+        warnings.append(f"Expected 3 sessions, found {counts['sessions']}.")
+    if counts["markets"] != 12:
+        warnings.append(f"Expected 12 official markets, found {counts['markets']}.")
+    if counts["rounds"] != 60:
+        warnings.append(f"Expected 60 official rounds, found {counts['rounds']}.")
+    if counts["participant_market_rows"] != 108:
+        warnings.append(f"Expected 108 official participant-market rows, found {counts['participant_market_rows']}.")
+    if counts["trades"] != 5626:
+        warnings.append(f"Expected 5,626 official trades, found {counts['trades']}.")
+
+    official_markets = tables.get("markets", pd.DataFrame()).copy()
+    if not official_markets.empty and "is_practice" in official_markets.columns:
+        official_markets["is_practice"] = _coerce_bool(official_markets["is_practice"])
+        practice_count = int(official_markets["is_practice"].sum())
+        if practice_count:
+            warnings.append(f"Filtered {practice_count} practice markets from the canonical panels.")
+
+        official = official_markets.loc[~official_markets["is_practice"]].copy()
+        if {"stage", "scenario_id"}.issubset(official.columns):
+            stage_scenario = official.groupby("stage")["scenario_id"].nunique(dropna=False)
+            confounds["stage_scenario_perfect"] = bool((stage_scenario <= 1).all())
+            if (stage_scenario > 1).any():
+                warnings.append("Observed stage/scenario variation; the current export is not perfectly confounded on that dimension.")
+            else:
+                warnings.append("Observed perfect confounding between stage and scenario in the official sample.")
+        if {"stage", "market_number"}.issubset(official.columns):
+            stage_market = official.groupby("stage")["market_number"].nunique(dropna=False)
+            confounds["stage_market_order_perfect"] = bool((stage_market <= 1).all())
+            if (stage_market > 1).any():
+                warnings.append("Observed stage/market-order variation; the current export is not perfectly confounded on that dimension.")
+            else:
+                warnings.append("Observed perfect confounding between stage and market order in the official sample.")
+        if {"stage", "true_probability"}.issubset(official.columns):
+            stage_prob = official.groupby("stage")["true_probability"].nunique(dropna=False)
+            confounds["stage_true_probability_perfect"] = bool((stage_prob <= 1).all())
+            if (stage_prob > 1).any():
+                warnings.append("Observed stage/probability variation; the current export is not perfectly confounded on that dimension.")
+            else:
+                warnings.append("Observed perfect confounding between stage and true probability in the official sample.")
+
+    if "trade_panel" in panels and "is_practice" in panels["trade_panel"].columns and panels["trade_panel"]["is_practice"].any():
+        errors.append("Trade panel unexpectedly includes practice-market rows.")
+    if "round_panel" in panels and "is_practice" in panels["round_panel"].columns and panels["round_panel"]["is_practice"].any():
+        errors.append("Round panel unexpectedly includes practice-market rows.")
+    if "trader_panel" in panels and "is_practice" in panels["trader_panel"].columns and panels["trader_panel"]["is_practice"].any():
+        errors.append("Trader panel unexpectedly includes practice-market rows.")
+    if "crra_panel" in panels and "is_practice" in panels["crra_panel"].columns and panels["crra_panel"]["is_practice"].any():
+        errors.append("CRRA panel unexpectedly includes practice-market rows.")
+    if "market_panel" in panels and "is_practice" in panels["market_panel"].columns and panels["market_panel"]["is_practice"].any():
+        errors.append("Market panel unexpectedly includes practice-market rows.")
+
+    key_checks = {
+        "market_panel": ["market_id", "session_id", "market_number", "stage", "true_probability"],
+        "round_panel": ["round_id", "market_id", "session_id", "market_number", "stage", "true_probability"],
+        "trader_panel": ["market_id", "participant_id", "session_id", "market_number", "stage"],
+        "crra_panel": ["market_id", "participant_id", "session_id", "market_number", "stage", "return_ratio"],
+        "trade_panel": ["trade_id", "round_id", "market_id", "participant_id", "session_id", "market_number", "stage"],
+    }
+    for panel_name, required_cols in key_checks.items():
+        panel = panels.get(panel_name)
+        if panel is None or panel.empty:
+            continue
+        missing_cols = [col for col in required_cols if col not in panel.columns]
+        if missing_cols:
+            errors.append(f"{panel_name} is missing required columns: {', '.join(missing_cols)}")
+            continue
+        missing_rows = int(panel[required_cols].isna().any(axis=1).sum())
+        if missing_rows:
+            errors.append(f"{panel_name} has {missing_rows} rows with missing join keys or core design fields.")
+
+    if "participant_sessions" in tables and not tables["participant_sessions"].empty and "session_id" in tables["participant_sessions"].columns:
+        expected_participant_rows = int(tables["participant_sessions"].shape[0])
+        if expected_participant_rows != 27:
+            warnings.append(f"Expected 27 participant-session rows, found {expected_participant_rows}.")
+
+    return {
+        "counts": counts,
+        "warnings": warnings,
+        "errors": errors,
+        "missing_tables": missing_tables,
+        "missing_panels": missing_panels,
+        "confounds": confounds,
+    }
+
+
+def build_analysis_manifest(tables: dict[str, pd.DataFrame], panels: dict[str, pd.DataFrame]) -> dict[str, Any]:
+    """Build a reproducibility manifest for the canonical analysis panels."""
+
+    design = validate_analysis_design(tables, panels)
+    manifest = {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "random_seed": 42,
+        "input_hashes": {name: _frame_hash(frame) for name, frame in sorted(tables.items())},
+        "output_hashes": {name: _frame_hash(frame) for name, frame in sorted(panels.items())},
+        "row_counts": {name: int(frame.shape[0]) for name, frame in sorted(panels.items())},
+        "design_warnings": design["warnings"],
+        "design_errors": design["errors"],
+        "counts": design["counts"],
+    }
+    return manifest
 
 
 def session_folds(panel: pd.DataFrame) -> list[tuple[np.ndarray, np.ndarray]]:
@@ -249,6 +419,7 @@ def _build_trade_panel(
 
     trade_frame["is_whale"] = np.isclose(pd.to_numeric(trade_frame["endowment_tokens"], errors="coerce"), 400.0)
     trade_frame["is_informed"] = trade_frame["role_tier"].eq("informed")
+    trade_frame = _add_treatment_flags(trade_frame)
     trade_frame["is_practice"] = False
 
     sort_cols = [col for col in ["session_id", "market_number", "round_number", "executed_at", "trade_id"] if col in trade_frame.columns]
@@ -292,6 +463,7 @@ def _build_trader_panel(trade_panel: pd.DataFrame, market_roles: pd.DataFrame, m
     base = _attach_market_columns(base, markets)
     base["is_whale"] = np.isclose(pd.to_numeric(base["endowment_tokens"], errors="coerce"), 400.0)
     base["is_informed"] = base["role_tier"].eq("informed")
+    base = _add_treatment_flags(base)
     base["is_practice"] = False
 
     trade_summary = _summarize_trades_by_participant_market(trade_panel)
@@ -317,7 +489,7 @@ def _build_round_panel(
     round_panel["is_practice"] = False
 
     round_trade_summary = _summarize_trades_by_round(trade_panel, market_roles)
-    delivered_signal_summary = _summarize_signals_by_round(signals)
+    delivered_signal_summary = _summarize_signals_by_round(signals, market_roles)
 
     round_panel = round_panel.merge(round_trade_summary, on=["round_id"], how="left")
     round_panel = round_panel.merge(delivered_signal_summary, on=["round_id"], how="left")
@@ -329,20 +501,134 @@ def _build_round_panel(
     round_panel["participant_count"] = round_panel["participant_count"].fillna(0).astype(int)
     round_panel["whale_volume_share"] = round_panel["whale_volume_share"].fillna(np.nan)
     round_panel["informed_trade_share"] = round_panel["informed_trade_share"].fillna(np.nan)
+    round_panel = _add_treatment_flags(round_panel)
+    round_panel["posterior_consensus_equal"] = round_panel["avg_delivered_posterior"].fillna(round_panel["true_probability"])
+    round_panel["posterior_consensus_endowment"] = round_panel["weighted_delivered_posterior"].fillna(round_panel["true_probability"])
+    round_panel["total_error_signed"] = round_panel["closing_price"] - round_panel["true_probability"]
+    round_panel["aggregation_error_signed"] = round_panel["closing_price"] - round_panel["posterior_consensus_equal"]
+    round_panel["signal_error_signed"] = round_panel["posterior_consensus_equal"] - round_panel["true_probability"]
     round_panel["abs_deviation_benchmark"] = (round_panel["closing_price"] - round_panel["bayesian_benchmark"]).abs()
     round_panel["signed_deviation_benchmark"] = round_panel["closing_price"] - round_panel["bayesian_benchmark"]
     round_panel["opening_abs_deviation_benchmark"] = (round_panel["opening_price"] - round_panel["bayesian_benchmark"]).abs()
     round_panel["aggregation_gap"] = round_panel["closing_price"] - round_panel["avg_delivered_posterior"]
-    round_panel["rei"] = np.where(
+    round_panel["round_improvement_index"] = np.where(
         round_panel["opening_abs_deviation_benchmark"] > 0,
         (round_panel["opening_abs_deviation_benchmark"] - round_panel["abs_deviation_benchmark"]) / round_panel["opening_abs_deviation_benchmark"],
         np.nan,
     )
+    round_panel["rei"] = round_panel["round_improvement_index"]
 
     round_panel["prior_closing_price"] = round_panel.groupby("market_id")["closing_price"].shift(1)
     round_panel["lagged_price_change"] = round_panel["opening_price"] - round_panel["prior_closing_price"]
     round_panel["price_change"] = round_panel["closing_price"] - round_panel["opening_price"]
     return round_panel
+
+
+def _build_market_panel(
+    markets: pd.DataFrame,
+    round_panel: pd.DataFrame,
+    trade_panel: pd.DataFrame,
+    market_roles: pd.DataFrame,
+    market_resolutions: pd.DataFrame,
+) -> pd.DataFrame:
+    if markets.empty:
+        return markets.copy()
+
+    market_panel = markets.rename(columns={"id": "market_id"}).copy()
+    market_panel = _add_treatment_flags(market_panel)
+    market_panel["is_practice"] = _coerce_bool(market_panel.get("is_practice", False))
+
+    final_rounds = (
+        round_panel.sort_values(["market_id", "round_number"], kind="mergesort")
+        .groupby("market_id", as_index=False)
+        .tail(1)
+        .copy()
+    )
+    final_rounds = final_rounds[
+        [
+            "market_id",
+            "round_id",
+            "round_number",
+            "opening_price",
+            "closing_price",
+            "bayesian_benchmark",
+            "true_probability",
+            "posterior_consensus_equal",
+            "posterior_consensus_endowment",
+            "total_error_signed",
+            "aggregation_error_signed",
+            "signal_error_signed",
+            "round_improvement_index",
+            "rei",
+            "abs_deviation_benchmark",
+            "signed_deviation_benchmark",
+            "round_volume",
+            "trade_count",
+            "participant_count",
+            "whale_volume_share",
+            "informed_trade_share",
+        ]
+    ].copy()
+    final_rounds = final_rounds.rename(
+        columns={
+            "round_id": "final_round_id",
+            "round_number": "final_round_number",
+            "opening_price": "final_opening_price",
+            "closing_price": "final_closing_price",
+            "bayesian_benchmark": "final_bayesian_benchmark",
+            "true_probability": "final_true_probability",
+            "posterior_consensus_equal": "posterior_consensus_equal",
+            "posterior_consensus_endowment": "posterior_consensus_endowment",
+            "total_error_signed": "total_error_signed",
+            "aggregation_error_signed": "aggregation_error_signed",
+            "signal_error_signed": "signal_error_signed",
+            "round_improvement_index": "round_improvement_index",
+            "rei": "rei",
+            "abs_deviation_benchmark": "final_abs_deviation_benchmark",
+            "signed_deviation_benchmark": "final_signed_deviation_benchmark",
+            "round_volume": "round_volume",
+            "trade_count": "trade_count",
+            "participant_count": "participant_count",
+            "whale_volume_share": "whale_volume_share",
+            "informed_trade_share": "informed_trade_share",
+        }
+    )
+
+    market_summary = (
+        trade_panel.groupby("market_id", dropna=False)
+        .agg(
+            trade_count=("trade_id", "size"),
+            trade_volume=("quantity", "sum"),
+            avg_trade_quantity=("quantity", "mean"),
+            avg_trade_impact=("trade_impact", "mean"),
+            avg_entry_deviation_from_benchmark=("entry_deviation_from_benchmark", lambda s: float(np.abs(pd.to_numeric(s, errors="coerce")).mean())),
+        )
+        .reset_index()
+    )
+
+    market_panel = market_panel.merge(final_rounds, on="market_id", how="left")
+    market_panel = market_panel.merge(market_summary, on="market_id", how="left", suffixes=("", "_trade"))
+    market_panel = market_panel.merge(market_roles.groupby("market_id", dropna=False).agg(
+        participant_count_roles=("participant_id", "nunique"),
+        informed_count=("role_tier", lambda s: int((s == "informed").sum())),
+        whale_count=("endowment_tokens", lambda s: int(np.isclose(pd.to_numeric(s, errors="coerce"), 400.0).sum())),
+    ).reset_index(), on="market_id", how="left")
+    market_panel = market_panel.merge(market_resolutions, on="market_id", how="left")
+
+    market_panel["posterior_consensus_equal"] = pd.to_numeric(market_panel["posterior_consensus_equal"], errors="coerce")
+    market_panel["posterior_consensus_endowment"] = pd.to_numeric(market_panel["posterior_consensus_endowment"], errors="coerce")
+    market_panel["total_error_signed"] = pd.to_numeric(market_panel["total_error_signed"], errors="coerce")
+    market_panel["aggregation_error_signed"] = pd.to_numeric(market_panel["aggregation_error_signed"], errors="coerce")
+    market_panel["signal_error_signed"] = pd.to_numeric(market_panel["signal_error_signed"], errors="coerce")
+    market_panel["round_improvement_index"] = pd.to_numeric(market_panel["round_improvement_index"], errors="coerce")
+    market_panel["rei"] = pd.to_numeric(market_panel["rei"], errors="coerce")
+    market_panel["opening_price"] = pd.to_numeric(market_panel["final_opening_price"], errors="coerce")
+    market_panel["closing_price"] = pd.to_numeric(market_panel["final_closing_price"], errors="coerce")
+    market_panel["bayesian_benchmark"] = pd.to_numeric(market_panel["final_bayesian_benchmark"], errors="coerce")
+    market_panel["round_number"] = pd.to_numeric(market_panel["final_round_number"], errors="coerce")
+    market_panel["is_practice"] = _coerce_bool(market_panel["is_practice"])
+    market_panel = market_panel.sort_values(["session_id", "market_number"], kind="mergesort").reset_index(drop=True)
+    return market_panel
 
 
 def _build_crra_panel(
@@ -366,6 +652,9 @@ def _build_crra_panel(
             "role_tier",
             "is_informed",
             "is_whale",
+            "has_informed",
+            "has_whale",
+            "has_both",
             "trade_count",
             "avg_quantity",
             "yes_ratio",
@@ -420,6 +709,7 @@ def _build_crra_panel(
 
     crra_panel = crra_panel.sort_values(["session_id", "market_number", "participant_id"], kind="mergesort").reset_index(drop=True)
     crra_panel["is_practice"] = False
+    crra_panel = _add_treatment_flags(crra_panel)
     return crra_panel
 
 
@@ -502,20 +792,83 @@ def _summarize_trades_by_round(trade_panel: pd.DataFrame, market_roles: pd.DataF
     return summary
 
 
-def _summarize_signals_by_round(signals: pd.DataFrame) -> pd.DataFrame:
+def _summarize_signals_by_round(signals: pd.DataFrame, market_roles: pd.DataFrame) -> pd.DataFrame:
     if signals.empty:
-        return pd.DataFrame(columns=["round_id", "avg_delivered_posterior", "delivered_signal_count"])
+        return pd.DataFrame(columns=["round_id", "avg_delivered_posterior", "weighted_delivered_posterior", "delivered_signal_count"])
 
     delivered = signals.loc[signals["delivered"]].copy()
     if delivered.empty:
-        return pd.DataFrame(columns=["round_id", "avg_delivered_posterior", "delivered_signal_count"])
+        return pd.DataFrame(columns=["round_id", "avg_delivered_posterior", "weighted_delivered_posterior", "delivered_signal_count"])
+
+    if "endowment_tokens" not in delivered.columns and not market_roles.empty:
+        delivered = delivered.merge(
+            market_roles[["market_id", "participant_id", "endowment_tokens"]],
+            on=["market_id", "participant_id"],
+            how="left",
+        )
+    if "endowment_tokens" not in delivered.columns:
+        delivered["endowment_tokens"] = np.nan
+    delivered["endowment_tokens"] = pd.to_numeric(delivered["endowment_tokens"], errors="coerce")
+    delivered["posterior"] = pd.to_numeric(delivered["posterior"], errors="coerce")
 
     summary = (
         delivered.groupby("round_id", dropna=False)["posterior"]
         .agg(avg_delivered_posterior="mean", delivered_signal_count="size")
         .reset_index()
     )
+    weighted = (
+        delivered.groupby("round_id", dropna=False)
+        .apply(
+            lambda group: pd.Series(
+                {
+                    "weighted_delivered_posterior": _weighted_mean(group["posterior"], group["endowment_tokens"]),
+                }
+            )
+        )
+        .reset_index()
+    )
+    summary = summary.merge(weighted, on="round_id", how="left")
     return summary
+
+
+def _add_treatment_flags(frame: pd.DataFrame) -> pd.DataFrame:
+    frame = frame.copy()
+    if "stage" not in frame.columns:
+        frame["has_informed"] = False
+        frame["has_whale"] = False
+        frame["has_both"] = False
+        return frame
+
+    stage = pd.to_numeric(frame["stage"], errors="coerce")
+    frame["has_informed"] = stage.isin([2, 4])
+    frame["has_whale"] = stage.isin([3, 4])
+    frame["has_both"] = stage.eq(4)
+    return frame
+
+
+def _weighted_mean(values: pd.Series, weights: pd.Series) -> float:
+    values = pd.to_numeric(values, errors="coerce")
+    weights = pd.to_numeric(weights, errors="coerce")
+    valid = values.notna() & weights.notna()
+    if not valid.any():
+        return np.nan
+    valid_values = values.loc[valid]
+    valid_weights = weights.loc[valid]
+    total_weight = float(valid_weights.sum())
+    if not np.isfinite(total_weight) or total_weight == 0:
+        return float(valid_values.mean()) if valid_values.notna().any() else np.nan
+    return float(np.average(valid_values, weights=valid_weights))
+
+
+def _frame_hash(frame: pd.DataFrame) -> str:
+    if frame.empty:
+        payload = b"empty"
+    else:
+        normalized = frame.copy()
+        normalized = normalized.sort_index(axis=1)
+        csv_bytes = normalized.to_csv(index=False, lineterminator="\n").encode("utf-8")
+        payload = csv_bytes
+    return hashlib.sha256(payload).hexdigest()
 
 
 def _groupwise_zscore(frame: pd.DataFrame, group_col: str, value_col: str) -> pd.Series:
