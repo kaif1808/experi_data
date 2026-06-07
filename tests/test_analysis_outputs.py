@@ -6,6 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pandas as pd
 import nbformat
 
 
@@ -76,14 +77,24 @@ def test_tier1_notebook_writes_expected_outputs(tmp_path):
             "results/tables/tier1/convergence_by_market.csv",
             "results/tables/tier1/error_decomposition.csv",
             "results/tables/tier1/return_distributions.csv",
+            "results/tables/tier1/gini_market_summary.csv",
+            "results/tables/tier1/gini_nonparametric_tests.csv",
             "results/figures/tier1/sample_audit.png",
             "results/figures/tier1/design_confounds.png",
             "results/figures/tier1/efficiency_by_stage.png",
             "results/figures/tier1/convergence_by_market.png",
             "results/figures/tier1/posterior_consensus_diagnostics.png",
             "results/figures/tier1/return_distributions.png",
+            "results/figures/tier1/gini_change_by_stage.png",
         ],
     )
+
+    gini_summary = pd.read_csv(workspace / "results" / "tables" / "tier1" / "gini_market_summary.csv")
+    assert {"gini_start", "gini_end", "gini_change"}.issubset(gini_summary.columns)
+    assert gini_summary["gini_change"].notna().any()
+
+    gini_tests = pd.read_csv(workspace / "results" / "tables" / "tier1" / "gini_nonparametric_tests.csv")
+    assert {"wilcoxon_signed_rank", "sign_test", "kruskal_wallis"}.issubset(set(gini_tests["test"]))
 
 
 def test_tier2_notebook_writes_expected_outputs(tmp_path):

@@ -36,7 +36,7 @@ def tier1_notebook():
                 """
                 # Tier 1 Econometric Baseline
 
-                This notebook is exploratory. The current export is small and perfectly confounded on stage, market order, scenario, and true probability, so every table below is descriptive or association-based only.
+                This notebook is exploratory. The current export is small and perfectly confounded on stage, market order, scenario, and true probability, so every table below is descriptive or association-based only. Inequality is summarized as the change in market Gini from endowments to final balances, with rank-based tests used for inference.
                 """
             ),
             code(
@@ -230,11 +230,86 @@ def tier1_notebook():
                     mean_return_ratio = mean(return_ratio, na.rm = TRUE),
                     median_return_ratio = median(return_ratio, na.rm = TRUE),
                     sd_return_ratio = sd(return_ratio, na.rm = TRUE),
-                    gini_final_balance = gini(final_balance),
                     .groups = "drop"
                   )
                 write_csv(return_distributions, file.path(table_dir, "return_distributions.csv"))
 
+                market_gini_summary <- crra_panel %>%
+                  group_by(session_id, market_id, stage, market_number) %>%
+                  summarise(
+                    n_participants = n_distinct(participant_id),
+                    gini_start = gini(endowment_tokens),
+                    gini_end = gini(final_balance),
+                    gini_change = gini_end - gini_start,
+                    .groups = "drop"
+                  )
+                write_csv(market_gini_summary, file.path(table_dir, "gini_market_summary.csv"))
+
+                gini_paired_test <- wilcox.test(
+                  market_gini_summary$gini_end,
+                  market_gini_summary$gini_start,
+                  paired = TRUE,
+                  exact = FALSE
+                )
+                gini_sign_test <- binom.test(
+                  sum(market_gini_summary$gini_change > 0, na.rm = TRUE),
+                  sum(!is.na(market_gini_summary$gini_change) & market_gini_summary$gini_change != 0)
+                )
+                gini_stage_kw <- kruskal.test(gini_change ~ factor(stage), data = market_gini_summary)
+
+                stage_pairs <- combn(sort(unique(market_gini_summary$stage)), 2, simplify = FALSE)
+                gini_pairwise_stage_tests <- map_dfr(stage_pairs, function(pair) {
+                  pair_data <- market_gini_summary %>% filter(stage %in% pair)
+                  pair_test <- wilcox.test(gini_change ~ factor(stage), data = pair_data, exact = FALSE)
+                  tibble(
+                    test = "wilcoxon_rank_sum",
+                    comparison = paste0("stage_", pair[1], "_vs_stage_", pair[2]),
+                    stage_a = pair[1],
+                    stage_b = pair[2],
+                    statistic = unname(pair_test$statistic),
+                    p_value = pair_test$p.value,
+                    p_value_adjusted = NA_real_,
+                    n = nrow(pair_data)
+                  )
+                }) %>%
+                  mutate(p_value_adjusted = p.adjust(p_value, method = "BH"))
+
+                gini_nonparametric_tests <- bind_rows(
+                  tibble(
+                    test = "wilcoxon_signed_rank",
+                    comparison = "gini_end_vs_gini_start",
+                    stage_a = NA_integer_,
+                    stage_b = NA_integer_,
+                    statistic = unname(gini_paired_test$statistic),
+                    p_value = gini_paired_test$p.value,
+                    p_value_adjusted = gini_paired_test$p.value,
+                    n = nrow(market_gini_summary)
+                  ),
+                  tibble(
+                    test = "sign_test",
+                    comparison = "gini_change_positive_vs_nonzero",
+                    stage_a = NA_integer_,
+                    stage_b = NA_integer_,
+                    statistic = unname(gini_sign_test$statistic),
+                    p_value = gini_sign_test$p.value,
+                    p_value_adjusted = gini_sign_test$p.value,
+                    n = sum(!is.na(market_gini_summary$gini_change) & market_gini_summary$gini_change != 0)
+                  ),
+                  tibble(
+                    test = "kruskal_wallis",
+                    comparison = "gini_change_by_stage",
+                    stage_a = NA_integer_,
+                    stage_b = NA_integer_,
+                    statistic = unname(gini_stage_kw$statistic),
+                    p_value = gini_stage_kw$p.value,
+                    p_value_adjusted = gini_stage_kw$p.value,
+                    n = nrow(market_gini_summary)
+                  )
+                ) %>%
+                  bind_rows(gini_pairwise_stage_tests)
+                write_csv(gini_nonparametric_tests, file.path(table_dir, "gini_nonparametric_tests.csv"))
+
+                set.seed(42)
                 bootstrap_means <- replicate(200, {
                   sampled_participants <- sample(unique(participant_returns$participant_id), replace = TRUE)
                   resampled <- map_dfr(sampled_participants, function(pid) filter(participant_returns, participant_id == pid))
@@ -256,7 +331,15 @@ def tier1_notebook():
                   labs(title = "Return distributions by stage and role tier", x = "Stage", y = "Return ratio", fill = "Role tier")
                 safe_write_plot(return_plot, file.path(fig_dir, "return_distributions.png"))
 
+                gini_change_plot <- ggplot(market_gini_summary, aes(factor(stage), gini_change, fill = factor(stage))) +
+                  geom_boxplot(outlier.alpha = 0.35, show.legend = FALSE) +
+                  geom_point(position = position_jitter(width = 0.08), alpha = 0.8, size = 1.8) +
+                  labs(title = "Change in market Gini from endowment to final balance", x = "Stage", y = "Gini change")
+                safe_write_plot(gini_change_plot, file.path(fig_dir, "gini_change_by_stage.png"))
+
                 print(return_distributions)
+                print(market_gini_summary)
+                print(gini_nonparametric_tests)
                 print(return_bootstrap_intervals)
                 """
             ),
@@ -401,7 +484,7 @@ def tier2_notebook():
                 informed_df["target"] = informed_df["is_informed"].astype(int)
                 informed_features = [
                     "avg_abs_price_impact", "directional_accuracy", "avg_entry_deviation_from_benchmark",
-                    "yes_ratio", "avg_quantity", "trade_count", "stage", "market_number",
+                    "yes_ratio", "avg_quantity", "trade_count", "stage",
                     "has_informed", "has_whale", "has_both"
                 ]
                 informed_features = [c for c in informed_features if c in informed_df.columns]
@@ -489,7 +572,7 @@ def tier2_notebook():
                 mispricing_features = [
                     "opening_price", "closing_price", "round_volume", "trade_count",
                     "whale_volume_share", "informed_trade_share", "posterior_consensus_equal",
-                    "posterior_consensus_endowment", "aggregation_gap", "stage", "market_number"
+                    "posterior_consensus_endowment", "aggregation_gap", "stage"
                 ]
                 mispricing_features = [c for c in mispricing_features if c in mispricing_df.columns]
                 X_mis = pd.get_dummies(mispricing_df[mispricing_features], drop_first=True)
