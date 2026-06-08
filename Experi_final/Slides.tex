@@ -1,0 +1,451 @@
+\documentclass[aspectratio=169]{beamer}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{tikz}
+
+%% ── Lime green palette ──────────────────────────────────────────
+\definecolor{lime}{RGB}{163, 230, 53}       % tailwind lime-400
+\definecolor{limedark}{RGB}{77, 124, 15}    % tailwind lime-700
+\definecolor{limemid}{RGB}{101, 163, 13}    % tailwind lime-600
+\definecolor{limelight}{RGB}{236, 252, 203} % tailwind lime-100
+\definecolor{charcoal}{RGB}{28, 28, 28}
+
+%% ── Wipe out any theme defaults ─────────────────────────────────
+\usetheme{default}
+\usecolortheme{default}
+\setbeamertemplate{navigation symbols}{}
+\setbeamertemplate{itemize items}{\textcolor{limemid}{\textbullet}}
+\setbeamertemplate{enumerate items}{\textcolor{limemid}{\insertenumlabel.}}
+
+%% ── Background: pure white ───────────────────────────────────────
+\setbeamercolor{background canvas}{bg=white}
+\setbeamercolor{normal text}{fg=charcoal}
+\setbeamercolor{frametitle}{fg=charcoal, bg=white}
+\setbeamercolor{framesubtitle}{fg=limemid}
+\setbeamercolor{block title}{fg=white, bg=limemid}
+\setbeamercolor{block body}{fg=charcoal, bg=limelight}
+\setbeamercolor{itemize item}{fg=limemid}
+\setbeamercolor{enumerate item}{fg=limemid}
+\setbeamercolor{section in toc}{fg=limedark}
+
+%% ── Frame title with lime left bar ──────────────────────────────
+\setbeamertemplate{frametitle}{
+  \vskip0.4cm
+  \begin{tikzpicture}
+    \fill[lime] (0,0) rectangle (0.18, 0.55);
+    \node[anchor=west, font=\large\bfseries, text=charcoal]
+      at (0.28, 0.27) {\insertframetitle};
+  \end{tikzpicture}
+  \vskip-0.1cm
+}
+
+%% ── Footer: lime rule + page number only ────────────────────────
+\setbeamertemplate{footline}{
+  \begin{tikzpicture}[remember picture, overlay]
+    \fill[lime] (0,0) rectangle (\paperwidth, 0.06cm);
+    \node[anchor=east, font=\tiny, text=limemid]
+      at (\paperwidth-0.2cm, 0.25cm) {\insertframenumber};
+  \end{tikzpicture}
+  \vskip0.45cm
+}
+
+%% ── Title page ───────────────────────────────────────────────────
+\setbeamertemplate{title page}{
+  \vfill
+  \begin{center}
+    {\fontsize{18}{22}\selectfont\bfseries\color{charcoal}
+      Information Aggregation in Heterogeneous\\[4pt] Prediction Markets}\\[6pt]
+    {\small\color{limemid} Evidence from Valdoria}\\[18pt]
+    {\normalsize\color{charcoal} Kai Faulkner \quad \textcolor{limemid}{---} \quad Rayyaan Kazi}\\[4pt]
+    {\small\color{limemid} Barcelona School of Economics}\\[2pt]
+    {\small\color{limemid} June 2026}
+  \end{center}
+  \vfill
+
+  %% Stock chart — anchored to page edges so it truly spans full width
+  \begin{tikzpicture}[remember picture, overlay]
+    \begin{scope}[
+      shift={(current page.south west)},
+      x=0.5cm, y=0.38cm,
+      yshift=0cm
+    ]
+      \fill[lime, opacity=0.15] plot[smooth] coordinates {
+        (0,  1.2)
+        (2,  1.8)
+        (4,  1.4)
+        (6,  2.4)
+        (8,  3.0)
+        (10, 2.5)
+        (12, 2.0)
+        (14, 2.4)
+        (16, 1.8)
+        (18, 2.6)
+        (20, 3.2)
+        (22, 2.8)
+        (24, 3.6)
+        (26, 3.2)
+        (28, 4.0)
+        (30, 3.6)
+        (32, 4.2)
+      } -- (32,0) -- (0,0) -- cycle;
+
+      \draw[limemid, line width=1.6pt, line cap=round]
+        plot[smooth] coordinates {
+          (0,  1.2)
+          (2,  1.8)
+          (4,  1.4)
+          (6,  2.4)
+          (8,  3.0)
+          (10, 2.5)
+          (12, 2.0)
+          (14, 2.4)
+          (16, 1.8)
+          (18, 2.6)
+          (20, 3.2)
+          (22, 2.8)
+          (24, 3.6)
+          (26, 3.2)
+          (28, 4.0)
+          (30, 3.6)
+          (32, 4.2)
+        };
+    \end{scope}
+  \end{tikzpicture}}
+─────────────────────────────────────────────────────────────────
+\begin{document}
+
+%% SLIDE 1 — Title
+\begin{frame}[plain]
+  \titlepage
+\end{frame}
+
+%% ─────────────────────────────────────────────────────────────────
+\begin{frame}{Motivation}
+  \textbf{\color{limedark}Do prediction markets aggregate dispersed private information efficiently?}
+
+  \medskip
+  Prediction markets are now used to forecast elections, policy decisions, and geopolitical events — but their accuracy hinges on whether prices can distil what dispersed traders privately know.
+
+  \bigskip
+  \begin{tikzpicture}
+    \fill[limelight] (0,0) rectangle (\linewidth, 1.1cm);
+    \draw[lime, line width=2pt] (0,0) -- (0,1.1cm);
+    \node[anchor=west, text width=0.88\linewidth, font=\small\itshape, text=limedark]
+      at (0.3cm, 0.55cm)
+      {``Half of `long shot' Polymarket bets on military action are successful''
+      \normalfont\tiny\color{limemid}\quad \textit{Financial Times}};
+  \end{tikzpicture}
+
+  \bigskip
+  Two ideas motivate this experiment:
+  \begin{itemize}
+    \item \textbf{Heterogeneous information:} Real markets feature insiders and noise
+          traders. Does the market price still reflect the Bayesian rational benchmark?
+    \item \textbf{Endowment asymmetry:} Capital-rich ``whale'' insiders can move prices
+          more, potentially distorting — or accelerating — aggregation.
+  \end{itemize}
+\end{frame}─────────────────────────────────────────────────────────────────
+%% SLIDE 3 — Literature
+\begin{frame}{Related Literature}
+
+  \textbf{\color{limedark}Plott \& Sunder (1988)}\\
+  {\small\color{limemid}\textit{Rational Expectations and the Aggregation of
+  Diverse Information in Laboratory Security Markets}}
+
+  \medskip
+  Foundational laboratory evidence on information aggregation in double-auction
+  markets. They find that markets with heterogenous traders only partially aggregate information, with average efficiency of 47\%. 
+
+  \textcolor{limelight}{\rule{\linewidth}{0.5pt}}
+
+  \textbf{\color{limedark}Smart, Mark, Bastian \& Waugh (2026)}\\
+  {\small\color{limemid}\textit{Manipulation in Prediction Markets:
+  An Agent-Based Modeling Experiment}}
+
+  \medskip
+  Whale agents temporarily distort prediction market prices proportionally
+  to their share of total market capital; herding and slow belief updating
+  amplify and prolong distortions. 
+
+\end{frame}
+
+%% ─────────────────────────────────────────────────────────────────
+%% SLIDE 4 — Experimental Design
+\begin{frame}{Experimental Design}
+
+  {\color{limedark}\textbf{The setting:}} 27 participants trade YES/NO contracts
+  in Valdoria, a browser-based prediction market, across 3 sessions of 4 markets each.
+  Prices update continuously via an LMSR automated market maker.
+
+  \vspace{0.3cm}
+
+  \begin{columns}[T]
+    \column{0.44\textwidth}
+    {\color{limedark}\textbf{Four stages}}
+    \vspace{0.5cm}
+    \small
+    \begin{tabular}{cl}
+      \toprule
+      Stage & Information structure \\
+      \midrule
+      1 & All low-precision \\
+      2 & Some high-precision traders \\
+      3 & Some whale traders \\
+      4 & High-precision whales \\
+      \bottomrule
+    \end{tabular}
+
+    \column{0.56\textwidth}
+    {\color{limedark}\textbf{How information works}}
+    \begin{itemize}
+      \item All traders receive a private signal each round
+      \item Informed traders get a higher-precision signal — more reliably correlated with the true outcome
+      \item We compute a \textbf{Bayesian benchmark}: the rational posterior given all signals delivered
+    \end{itemize}
+  \end{columns}
+
+\end{frame}
+%% ───────────────────────────────────────────────%% SLIDE 5 — Results: Price Accuracy
+\begin{frame}{Results I — Price Accuracy Across Stages}
+
+\textbf{Measure:} Mean absolute deviation (MAD) of round-closing price from true probability $p^*$
+
+\begin{columns}[T]
+  \column{0.55\textwidth}
+  \begin{center}
+    \includegraphics[width=\linewidth]{price_accuracy_bar.pdf}
+  \end{center}
+  \column{0.45\textwidth}
+  {\color{valdgreen}\textbf{Key findings}}
+  \begin{itemize}
+    \item Introducing informed traders halves the MAD
+          (Stage 1~$\to$~2)
+          {\small\color{mutedtext}\\\textit{(Mann-Whitney $U$ test, $p = 0.031$)}}
+    \item Whale endowments (Stages 3 and 4) do not materially worsen accuracy
+  \end{itemize}
+  \vspace{0.4cm}
+  {\small\color{valdgreen} Error bars $= \pm1$ SD.
+  $n = 15$ round-market obs.\ per stage; 3 sessions.}
+\end{columns}
+
+\vfill
+
+\end{frame}
+
+%% ─────────────────────────────────────────────────────────────────
+%% SLIDE 6 — Results: Trading Volume and Benchmark Deviation
+\begin{frame}{Results II — Benchmark Deviation}
+  
+  {\color{limedark}\textbf{Key Dynamics}}
+  \begin{itemize}
+    \item \small \textbf{Benchmark Deviation:} Prices converge towards $p^*$ but do not track the 
+Bayesian rational posterior — in informed stages, prices systematically fall 
+between the prior and the benchmark, suggesting partial rather than full 
+updating on private signals.
+  \end{itemize}
+
+  \vfill
+
+  \begin{center}
+    % Dropping the extra text line frees up vertical room, allowing us to bump the height constraint safely to 65%
+    \includegraphics[height=0.6\textheight,keepaspectratio]{bayesian_benchmark_deviation_full.png}
+  \end{center}
+
+\end{frame}
+
+%% ─────────────────────────────────────────────────────────────────
+%% SLIDE 7 — Statistical Analysis: Returns
+\begin{frame}{Results III — Returns by Information Tier}
+
+\begin{columns}[T]
+
+  %% ── LEFT: violin plot ───────────────────────────────────────────────────────
+  \begin{column}{0.62\textwidth}
+    \vspace{0.1cm}
+    \includegraphics[width=\linewidth]{payoff_informed_vs_uninformed.pdf}
+  \end{column}
+
+  %% ── RIGHT: stats + bullets ──────────────────────────────────────────────────
+  \begin{column}{0.35\textwidth}
+    \vspace{0.2cm}
+
+    {\small\textbf{Return ratio:}
+    $\displaystyle\frac{b_{\text{final}} - b_{\text{endow}}}{b_{\text{endow}}}$
+    per participant-market}
+
+    \bigskip
+
+    {\small\textbf{Mann-Whitney U test}\\
+    (informed vs.\ uninformed, stages 2 \& 4)\\[4pt]
+    $U = 291$,\quad $p = 0.551$\\[2pt]
+    {\color{mutedtext}\textit{not significant}}}
+
+    \bigskip
+
+ Informed traders do \textbf{not} earn significantly
+            higher returns — consistent with rapid price discovery
+            eliminating the information rent.
+
+  \end{column}
+
+\end{columns}
+
+\vfill
+
+
+\end{frame}
+
+
+
+%% ─────────────────────────────────────────────────────────────────
+%% SLIDE 8 — Statistical Analysis: Gini
+
+%% ─────────────────────────────────────────────────────────────────
+%% SLIDE 9 — Findings & Theory
+\begin{frame}{Findings and Relation to Theory}
+  \begin{enumerate}\setlength\itemsep{10pt}
+    \item \textbf{\color{limedark}Partial information aggregation.}
+          Introducing private signals substantially reduces price error. Markets partially
+          aggregate heterogeneous information, consistent with the rational expectations
+          equilibrium of Plott \& Sunder (1988).
+
+    \item \textbf{\color{limedark}Overreaction to signals.}
+          Prices deviate \emph{further} from the Bayesian benchmark in treated stages than in
+          the uninformed baseline — consistent with herding or momentum dynamics, not full
+          rational aggregation.
+
+    \item \textbf{\color{limedark}No information rent.}
+          Informed traders earn near-zero average returns, consistent with Grossman--Stiglitz
+          (1980): competition among insiders arbitrages away the signal premium.
+  \end{enumerate}
+\end{frame}
+
+%% ─────────────────────────────────────────────────────────────────
+\begin{frame}{Limitations and Future Work}
+
+{\color{valdgreen}\textbf{Limitations}}
+\begin{itemize}\setlength\itemsep{4pt}
+  \item \textbf{Small sample:} 3 sessions, 9 participants each
+  \item \textbf{Session effects:} Unobserved between-session variation may confound stage comparisons
+  \item \textbf{Fixed stage ordering:} All sessions ran stages in the same sequence;
+       so learning effects cannot be
+      ruled out as a confound
+\end{itemize}
+
+\bigskip
+
+{\color{valdgreen}\textbf{Future Work}}
+\begin{itemize}\setlength\itemsep{4pt}
+  \item Run additional sessions to increase statistical power and test robustness
+  \item Develop agent-based simulations of the market to generate
+        testable predictions under controlled parameter variation
+  \item Vary whale endowment size and number to identify distortion thresholds
+  \item Elicit beliefs directly to test whether overreaction reflects misspecified
+        priors or strategic behaviour
+\end{itemize}
+
+\end{frame}
+
+\begin{frame}{AI Usage}
+  This project used large language model assistance across four areas:
+
+  \bigskip
+  \begin{itemize}\setlength\itemsep{10pt}
+    \item \textbf{Game development:} Coding the Valdoria experiment server —
+          market mechanics, LMSR implementation, session management, and the
+          participant-facing interface.
+
+    \item \textbf{Optimal design:} Working out game rules and parameters —
+          signal precision tiers, endowment levels, the $b$-parameter, round
+          length, and rotation matrix construction.
+
+    \item \textbf{Data analysis:} Cleaning and merging exported session tables,
+          computing outcome variables and statistical tests
+
+    \item \textbf{Slide production:} Generating the \LaTeX\ Beamer code for
+          this presentation.
+  \end{itemize}
+\end{frame}
+
+%% SLIDE — Whale Trading Activity
+\begin{frame}{Appendix I — Whale Trading Activity}
+
+%% ── TOP: single stat ────────────────────────────────────────────────────────
+\textbf{Mann-Whitney U test} (S1 vs.\ S3):\quad
+$U = 168$,\quad $p = 0.011^{**}$ — whale stages generate significantly higher market volume.
+
+\vspace{0.3cm}
+
+%% ── BOTTOM: figure ───────────────────────────────────────────────────────────
+\begin{center}
+  \includegraphics[width=\linewidth]{test2_whale_volume_full.png}
+\end{center}
+
+\vfill
+
+
+\end{frame}
+
+%% APPENDIX — Return Distributions by Role
+\begin{frame}{Appendix II — Return Distributions by Role}
+
+\begin{columns}[T]
+
+  %% ── LEFT: figure ─────────────────────────────────────────────────────────────
+  \begin{column}{0.75\textwidth}
+    \vspace{0.1cm}
+    \includegraphics[width=\linewidth]{returns_kde_by_role_v2.png}
+  \end{column}
+
+  %% ── RIGHT: interpretation ────────────────────────────────────────────────────
+  \begin{column}{0.35\textwidth}
+    \vspace{0.2cm}
+
+    {\color{valdgreen}\textbf{Key finding:}} Returns are broadly centred on zero across all roles and stages — no group earns a systematic premium.
+
+    \bigskip
+     \textbf{Informed traders} earn slightly \textit{less} than uninformed
+
+     \medskip
+     
+    \textbf{Whales} have a bimodal distribution — large endowments increase exposure and loss potential, not returns
+
+  \end{column}
+
+\end{columns}
+
+\vfill
+
+
+\end{frame}
+
+\begin{frame}{Appendix III — Within-Round Price Distortion (Session 2, Stage 3)}
+
+{\color{valdgreen}\textbf{Whale trades visibly distort price paths}} — consistent
+with Smart, Mark, Bastian \& Waugh (2026) — yet closing prices remain close to the
+Bayesian benchmark ($p^* = 0.25$), indicating the market self-corrects.
+
+\medskip
+
+\vspace{0.3cm}
+\begin{center}
+  \includegraphics[width=1\linewidth]{stage3_session2_row.pdf}
+\end{center}
+
+
+\end{frame}
+
+\begin{frame}{Appendix IV — Price Accuracy by Session}
+
+\begin{center}
+  \includegraphics[width=0.8\linewidth]{mad_by_session.pdf}
+\end{center}
+
+\smallskip
+{\small\color{mutedtext}
+The Stage 1 $\to$ 2 improvement holds in all three sessions.
+Session 3 starts with unusually low Stage 1 MAD but follows the same directional pattern.}
+
+\end{frame}
+
+\end{document}
